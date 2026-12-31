@@ -1,0 +1,5 @@
+# SM8750 SoC patch series for xnu-12377.121.6.
+# Note: Aff2 MPIDR masking (cpu6=0x10000, cpu7=0x10100) and MAX_CPUS=16 are already
+# supplied by UniXNU's arch:patches/xnu/series (arm64-aff2-mpidr-and-16cpus.patch);
+# do NOT add SM8550's 16-bit Aff0/Aff1-only native-smp-secondary.patch here.
+sheng-platform-power.patch

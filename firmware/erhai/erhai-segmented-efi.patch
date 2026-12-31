@@ -1,0 +1,63 @@
+--- a/uefi/Platforms/OnePlus/erhaiPkg/Library/MemoryMapLib/ErhaiLiveMap.inc
++++ b/uefi/Platforms/OnePlus/erhaiPkg/Library/MemoryMapLib/ErhaiLiveMap.inc
+@@ -72,9 +72,17 @@
+     if (!em_build_fd_plan(&layout, baseRegs, baseCount,
+                           ERHAI_RAMOOPS_BASE, ERHAI_RAMOOPS_BASE + ERHAI_RAMOOPS_SIZE, &plan))
+         return FALSE;
+-    if (plan.entry_count >= MAX_ARM_MEMORY_REGION_DESCRIPTOR_COUNT)
+-        return FALSE;
+-
++    if (plan.entry_count + 4 >= MAX_ARM_MEMORY_REGION_DESCRIPTOR_COUNT)
++        return FALSE;
++
++    CONST UINT64 stableStart=0x8c0000000ULL, stableEnd=0xac0000000ULL;
++    CONST UINT64 headStart=0x880000000ULL, headEnd=headStart+0x20000000ULL;
++    if (!layout.main_count || layout.main[0].start != headStart || layout.main[0].end < headEnd)
++        return FALSE;
++    BOOLEAN stable = FALSE;
++    for (UINT32 ri=0; ri<layout.main_count; ++ri)
++        if (layout.main[ri].start<=stableStart && layout.main[ri].end>=stableEnd) stable=TRUE;
++    if (!stable) return FALSE;
+     UINT8 count = 0;
+     for (UINT32 i = 0; i < plan.entry_count; ++i) {
+         CONST struct em_fd_entry *e = &plan.entries[i];
+@@ -110,14 +118,31 @@
+             dst->MemoryType = BsData;
+             dst->ArmAttributes = WRITE_BACK_XN;
+         } else if (e->source == EM_FD_XNU_RAM) {
+-            em_format_name(dst->Name, "XNU_RAM", NULL, e->sub_index, TRUE);
+-            dst->Address = e->start;
+-            dst->Length = e->end - e->start;
+-            dst->HobOption = AddMem;
+-            dst->ResourceType = SYS_MEM;
+-            dst->ResourceAttribute = SYS_MEM_CAP;
+-            dst->MemoryType = Conv;
+-            dst->ArmAttributes = WRITE_BACK_XN;
++            // Begin the XNU allocation at the original Erhai address. No
++            // new allocator ranges. Reserve below-window DMA space until EBS.
++            UINT64 a=e->start;
++            while (a<e->end) {
++                UINT64 end=e->end;
++                if (a<headEnd && end>headEnd) end=headEnd;
++                if (a<stableStart && end>stableStart) end=stableStart;
++                if (a<stableEnd && end>stableEnd) end=stableEnd;
++                // Hold all other FDT runs out of the initial contiguous window.
++                BOOLEAN legacy=(a>=stableStart && end<=stableEnd);
++                if ((a|end)&4095ULL || end<=a) return FALSE;
++                em_format_name(dst->Name,"XNU_RAM",NULL,count,FALSE);
++                dst->Address = a;
++                dst->Length = end-a;
++                dst->HobOption = AddMem;
++                dst->ResourceType = SYS_MEM;
++                dst->ResourceAttribute = SYS_MEM_CAP;
++                dst->MemoryType = legacy ? Conv : BsData;
++                dst->ArmAttributes = WRITE_BACK_XN;
++                a=end;
++                if (a<e->end) {
++                    if (count >= MAX_ARM_MEMORY_REGION_DESCRIPTOR_COUNT-1) return FALSE;
++                    dst=&gMemoryDescriptor[count++];
++                }
++            }
+         } else if (e->source == EM_FD_RAMOOPS) {
+             em_format_name(dst->Name, "Ramoops", NULL, 0U, TRUE);
+             dst->Address = e->start;

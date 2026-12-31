@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout UniXNU-erhai-ipados
+        uses: actions/checkout@v4
+        with:
+          path: UniXNU-erhai-ipados
+
+      - name: Check tracked sources and the public README
+        run: python3 UniXNU-erhai-ipados/scripts/check-public-tree.py
+
+      - name: Checkout pinned UniXNU core
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 6a8a3639b16b2bae452034e3701b03d8d9a4b111
+          path: UniXNU
+
+      - name: Checkout pinned NativeMetal-A830 (ABI wire & PM4/Rust checks)
+        uses: actions/checkout@v4
+        with:
+          repository: deanu/NativeMetal-A830
+          ref: 9cf9cce8440de82f64b6d6289ba55982a0607620
+          path: NativeMetal-A830
+
+      - name: Install host tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq device-tree-compiler clang libssl-dev
+
+      - name: Verify pinned public root policy inputs
+        run: python3 UniXNU-erhai-ipados/scripts/prepare-root-policies.py
+
+      - name: Run repository, DTS, Format-2, and dry-run packaging checks
+        run: |
+          chmod +x UniXNU-erhai-ipados/scripts/*.sh UniXNU-erhai-ipados/scripts/*.py
+          python3 UniXNU-erhai-ipados/scripts/check-erhai.py --unixnu UniXNU
+          python3 UniXNU-erhai-ipados/scripts/dualboot-partition-plan.py --self-test
+          python3 UniXNU-erhai-ipados/package/tests/test_erhai_dual.py -v
+          UniXNU-erhai-ipados/scripts/package.sh --unixnu UniXNU --dry-run
+          UniXNU-erhai-ipados/scripts/package.sh --unixnu UniXNU --bringup --dry-run
+
+      - name: Run erhai board & ShengUfs SM8750 host C++ tests
+        run: |
+          mkdir -p /tmp/ci-tests
+          clang++ -std=c++20 -Wall -Wextra -Werror \
+            UniXNU-erhai-ipados/package/tests/test_erhai_board.cpp \
+            UniXNU-erhai-ipados/package/ErhaiPlatformPower.cpp \
+            UniXNU-erhai-ipados/package/ErhaiGpuPlatform.cpp \
+            UniXNU-erhai-ipados/package/ErhaiLegacyDisplayBridge.cpp \
+            UniXNU-erhai-ipados/package/ErhaiAudioBridge.cpp \
+            -o /tmp/ci-tests/test_erhai_board
+          /tmp/ci-tests/test_erhai_board
+
+          for t in SmmuTakeover CompletionWait RootLayout RootPublication RootWindowRead RootDiagnostics TransferPoll WriteBooster RootCommands; do
+            clang++ -std=c++17 -IUniXNU-erhai-ipados/drivers/ShengUfs \
+              "UniXNU-erhai-ipados/drivers/ShengUfs/tests/$t.cpp" -lcrypto -o "/tmp/ci-tests/ufs_$t"
+            "/tmp/ci-tests/ufs_$t"
+          done
+
+      - name: Run Adreno 830 core host tests, C++/Rust wire ABI check, and NativeMetal-A830 checks
+        run: |
+          GPU=UniXNU-erhai-ipados/soc/sm8750-common/kits/Sm8750Platform/gpu
+          A830="$GPU/Sm8750Gpu/adreno830"
+          COMMON=UniXNU-erhai-ipados/soc/sm8750-common/kits/Sm8750Platform/common
+          INC=/tmp/ci-a830-inc
+          for h in IOKit/IOTypes.h IOKit/IOReturn.h IOKit/IOBufferMemoryDescriptor.h IOKit/IOLib.h kern/task.h; do
+            mkdir -p "$(dirname "$INC/$h")"
+            echo '#include "XnuMemoryFixture.h"' > "$INC/$h"
+          done
+          mkdir -p "$INC/kern"
+          echo '#include "Adreno830HostClock.h"' > "$INC/kern/clock.h"
+          BASE_INC=(-I"$INC" -I"$A830/tests" -I"$A830" -I"$GPU/Sm8750Gpu/kits/ArmSmmu4K" -I"$GPU/Sm8750Gpu/kits/AdrenoPM4" -I"$COMMON/include" -I"$COMMON/scm" -I"$A830/platform/sm8750")
+
+          clang++ -std=c++23 -O2 -Wall -Wextra -Werror -DADRENO830_HOST_TEST "${BASE_INC[@]}" "$A830/NativeAdrenoMemory.cpp" "$A830/tests/test_memory.cpp" -o /tmp/ci-tests/a830_memory
+          /tmp/ci-tests/a830_memory
+          clang++ -std=c++17 -O2 -Wall -Wextra -Werror -DADRENO830_HOST_TEST "${BASE_INC[@]}" "$A830/tests/test_vm_alias.cpp" -o /tmp/ci-tests/a830_vm_alias
+          /tmp/ci-tests/a830_vm_alias
+          clang++ -std=c++23 -O2 -Wall -Wextra -Werror -DADRENO830_HOST_TEST "${BASE_INC[@]}" "$A830/NativeAdrenoBoard.cpp" "$A830/tests/test_board.cpp" -o /tmp/ci-tests/a830_board
+          /tmp/ci-tests/a830_board
+          clang++ -std=c++23 -O2 -Wall -Wextra -Werror -DADRENO830_HOST_TEST "${BASE_INC[@]}" "$A830/NativeAdrenoSha256.cpp" "$A830/NativeAdrenoFirmware.cpp" "$A830/NativeAdrenoFirmwareDefaults.cpp" "$A830/tests/test_sha256.cpp" -o /tmp/ci-tests/a830_sha256
+          /tmp/ci-tests/a830_sha256
+
+          python3 UniXNU-erhai-ipados/scripts/check-a830-wire.py NativeMetal-A830
+          (cd NativeMetal-A830 && ./tools/test-a830)
+          (cd NativeMetal-A830 && cargo test --locked -p backend-xnu-adreno --features a830-direct)

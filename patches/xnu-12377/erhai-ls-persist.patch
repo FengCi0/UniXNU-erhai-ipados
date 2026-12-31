@@ -1,0 +1,23 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8812,3 +8812,3 @@
+ static void
+-native_ls_store_drop(proc_t p, user_addr_t scratch)
++native_ls_store_bootstrap(proc_t p, user_addr_t scratch)
+ {
+@@ -8872,2 +8872,15 @@
+ }
++static void
++native_ls_store_drop(proc_t p, user_addr_t scratch)
++{
++	/* Reuse lsd's existing database only on provisioned, persistent Erhai
++	 * boots. For a new app set use the original bootstrap path. */
++	unsigned keep = 0, persist = 0;
++	if (PE_parse_boot_argn("erhai-ls-keep", &keep, sizeof(keep)) && keep == 1 &&
++	    PE_parse_boot_argn("data-persist", &persist, sizeof(persist)) && persist == 2) {
++		native_ls_store_status = -3;
++		return;
++	}
++	native_ls_store_bootstrap(p, scratch);
++}
+ static void

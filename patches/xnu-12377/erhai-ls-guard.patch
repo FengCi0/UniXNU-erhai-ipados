@@ -1,0 +1,447 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8773,48 +8773,200 @@
+ /* Stage 3C-8. Read-only identity evidence, never a cache-reuse override.
+  * Do not retain vnode references, UUIDs, file names or database contents. */
+-uint32_t erhai_registry[32];
++uint32_t erhai_registry[42];
+ extern volatile uint32_t erhai_registry_ready;
++
++/* Stage 3C-9. A registration cache is reusable only after a matching
++ * successful boot. The journal is a root-owned file on the Data filesystem.
++ * An interrupted boot leaves PENDING on disk, even on the reuse path. */
++enum { ER_LS_NEW=1, ER_LS_CHANGE, ER_LS_RETRY, ER_LS_STORE, ER_LS_VOLUME,
++       ER_LS_IO, ER_LS_KEEP, ER_LS_OFF };
++enum { ER_LS_PENDING=1, ER_LS_GOOD=2 };
++#define ER_LS_MAGIC 0x45524c53u
++#define ER_LS_BUILD 0x24a44609u /* 24A446, app set / mount generation 09 */
++struct er_ls_token {
++	uint32_t magic, version, phase, failures;
++	uint64_t identity, check;
++};
++
++static uint64_t
++er_ls_check(const struct er_ls_token *t)
++{
++	return t->identity ^ ((uint64_t)t->version << 32) ^ t->magic ^
++	       ((uint64_t)t->failures << 32) ^ t->phase ^ 0x61d4ac97d225c136ULL;
++}
++
++static unsigned
++er_ls_pick(const struct er_ls_token *old, uint64_t identity, int complete, int usable)
++{
++	if (!complete) return ER_LS_VOLUME;
++	if (old->magic != ER_LS_MAGIC || old->check != er_ls_check(old)) return ER_LS_NEW;
++	if (old->version != ER_LS_BUILD || old->identity != identity) return ER_LS_CHANGE;
++	if (old->phase != ER_LS_GOOD || old->failures) return ER_LS_RETRY;
++	if (!usable) return ER_LS_STORE;
++	return ER_LS_KEEP;
++}
++
++static struct er_ls_token
++er_ls_arm(const struct er_ls_token *old, unsigned reason, uint64_t identity)
++{
++	uint32_t failed = reason == ER_LS_RETRY ?
++	    (old->failures < 255 ? old->failures + 1 : 255) : 0;
++	struct er_ls_token next = { ER_LS_MAGIC, ER_LS_BUILD, ER_LS_PENDING, failed, identity, 0 };
++	next.check = er_ls_check(&next);
++	return next;
++}
++
++/* First stable desktop, including actual input and continuing display progress.
++ * A lost or respawned session cannot certify the failed attempt. */
++struct er_ls_health {
++	int home, compositor;
++	uint32_t frames, touches, ticks, failed;
++};
++static int
++er_ls_healthy(struct er_ls_health *h, int home, int compositor, uint32_t frames, uint32_t touches)
++{
++	if (h->failed) return 0;
++	if (!h->home) {
++		if (home <= 1 || compositor <= 1 || !frames) return 0;
++		h->home = home;
++		h->compositor = compositor;
++		h->frames = frames;
++		h->touches = touches;
++		return 0;
++	}
++	if (home != h->home || compositor != h->compositor) {
++		h->failed = 1;
++		return 0;
++	}
++	++h->ticks;
++	return h->ticks >= 6 && touches && frames > h->frames && frames - h->frames >= 60;
++}
++
++/* The only file this journal writes. Never truncate a name supplied by an
++ * app. Validate each open, including the late acknowledgement from the worker. */
++static const char er_ls_path[] = "/private/var/.erhai-ls-guard";
++static struct er_ls_token er_ls_current;
++static struct er_ls_health er_ls_desktop;
++static uint64_t er_ls_identity = 14695981039346656037ULL;
++static unsigned er_ls_volumes;
++uint32_t erhai_ls_journal[6];
++
++static void
++er_ls_hash(const void *p, size_t len)
++{
++	const uint8_t *bytes = p;
++	for (size_t i = 0; i < len; ++i)
++		er_ls_identity = (er_ls_identity ^ bytes[i]) * 1099511628211ULL;
++}
++
++static int
++er_ls_file(struct er_ls_token *before, const struct er_ls_token *after, int create)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	int mode = FREAD | (after ? FWRITE : 0);
++	int error = vnode_open(er_ls_path, mode | O_NOFOLLOW | O_NONBLOCK |
++	    (create ? O_CREAT | O_EXCL : 0), 0600, 0, &vp, ctx);
++	if (error) return error;
++	struct vnode_attr attr;
++	VATTR_INIT(&attr);
++	VATTR_WANTED(&attr, va_uid);
++	VATTR_WANTED(&attr, va_mode);
++	VATTR_WANTED(&attr, va_nlink);
++	VATTR_WANTED(&attr, va_data_size);
++	if (vnode_vtype(vp) != VREG || vnode_getattr(vp, &attr, ctx) ||
++	    !VATTR_IS_SUPPORTED(&attr, va_uid) || !VATTR_IS_SUPPORTED(&attr, va_mode) ||
++	    !VATTR_IS_SUPPORTED(&attr, va_nlink) || !VATTR_IS_SUPPORTED(&attr, va_data_size) ||
++	    attr.va_uid || attr.va_nlink != 1 || (attr.va_mode & 0777) != 0600 ||
++	    attr.va_data_size != (create ? 0 : sizeof(*before))) {
++		error = EINVAL;
++	} else if (!create) {
++		int resid = 0;
++		struct er_ls_token actual = {0};
++		error = vn_rdwr(UIO_READ, vp, (caddr_t)&actual, sizeof(actual), 0, UIO_SYSSPACE, 0,
++		    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		if (!error && (resid || actual.magic != ER_LS_MAGIC ||
++		    (after && memcmp(&actual, before, sizeof(actual))))) error = EINVAL;
++		if (!error && !after) *before = actual;
++	}
++	if (!error && after) {
++		int resid = 0;
++		error = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)after, sizeof(*after), 0,
++		    UIO_SYSSPACE, IO_UNIT | IO_SYNC, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		if (!error && resid) error = EIO;
++		if (!error) error = VNOP_FSYNC(vp, MNT_WAIT, ctx);
++	}
++	int close_error = vnode_close(vp, mode, ctx);
++	return error ? error : close_error;
++}
++
++/* Only the UI diagnostics worker calls this at compact log cadence. */
++void erhai_ls_confirm(int, int, uint32_t, uint32_t);
++void
++erhai_ls_confirm(int home, int compositor, uint32_t frames, uint32_t touches)
++{
++	if (!os_atomic_load(&erhai_registry_ready, acquire) ||
++	    os_atomic_load(&erhai_ls_journal[1], relaxed) != ER_LS_PENDING ||
++	    os_atomic_load(&erhai_ls_journal[3], relaxed)) return;
++	if (!er_ls_healthy(&er_ls_desktop, home, compositor, frames, touches)) {
++		if (er_ls_desktop.failed) os_atomic_store(&erhai_ls_journal[5], 1u, relaxed);
++		return;
++	}
++	struct er_ls_token success = er_ls_current;
++	success.phase = ER_LS_GOOD;
++	success.failures = 0;
++	success.check = er_ls_check(&success);
++	int err = er_ls_file(&er_ls_current, &success, 0);
++	if (err) os_atomic_store(&erhai_ls_journal[3], (uint32_t)err, release);
++	else os_atomic_store(&erhai_ls_journal[1], ER_LS_GOOD, release);
++}
+
+ static void
+ erhai_volume_stamp(const char *path, unsigned slot)
+ {
+-	vfs_context_t ctx = vfs_context_current();
++	vfs_context_t ctx = vfs_context_current();
+-	vnode_t vp = NULLVP;
++	vnode_t vp = NULLVP;
+-	uint32_t *row = &erhai_registry[slot * 5];
+-	int rc = vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
++	uint32_t *row = &erhai_registry[slot * 5 + (slot >= 5 ? 7 : 0)];
++	int rc = vnode_lookup(path, slot == 6 ? 0 : VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
+-	if (rc) {
++	if (rc) {
+-		row[0] = (uint32_t)rc;
++		row[0] = (uint32_t)rc;
+-		return;
++		return;
+-	}
++	}
+-	mount_t mp = vnode_mount(vp);
++	mount_t mp = vnode_mount(vp);
+-	struct vfsstatfs *sp = vfs_statfs(mp);
++	struct vfsstatfs *sp = vfs_statfs(mp);
+-	row[1] = (uint32_t)sp->f_fsid.val[0];
++	row[1] = (uint32_t)sp->f_fsid.val[0];
+-	row[2] = (uint32_t)sp->f_fsid.val[1];
++	row[2] = (uint32_t)sp->f_fsid.val[1];
+-	struct vfs_attr *attr = kalloc_data(sizeof(*attr), Z_WAITOK | Z_ZERO);
++	struct vfs_attr *attr = kalloc_data(sizeof(*attr), Z_WAITOK | Z_ZERO);
+-	if (attr) {
++	if (attr) {
+-		VFSATTR_INIT(attr);
++		VFSATTR_INIT(attr);
+-		VFSATTR_WANTED(attr, f_uuid);
++		VFSATTR_WANTED(attr, f_uuid);
+-		rc = vfs_getattr(mp, attr, ctx);
++		rc = vfs_getattr(mp, attr, ctx);
+-		if (!rc && VFSATTR_IS_SUPPORTED(attr, f_uuid)) {
++		if (!rc && VFSATTR_IS_SUPPORTED(attr, f_uuid)) {
+-			uint32_t tag = 2166136261u, any = 0;
++			uint32_t tag = 2166136261u, any = 0;
+-			for (unsigned j = 0; j < sizeof(attr->f_uuid); ++j) {
++			for (unsigned j = 0; j < sizeof(attr->f_uuid); ++j) {
+-				any |= attr->f_uuid[j];
++				any |= attr->f_uuid[j];
+-				tag = (tag ^ attr->f_uuid[j]) * 16777619u;
++				tag = (tag ^ attr->f_uuid[j]) * 16777619u;
+-			}
++			}
+-			row[3] = any ? tag : 0;
++			row[3] = any ? tag : 0;
++			er_ls_hash(attr->f_uuid, sizeof(attr->f_uuid));
+-		} else if (!rc) {
++		} else if (!rc) {
+-			rc = ENOTSUP;
++			rc = ENOTSUP;
+-		}
++		}
+-		kfree_data(attr, sizeof(*attr));
++		kfree_data(attr, sizeof(*attr));
+-	} else {
++	} else {
+-		rc = ENOMEM;
++		rc = ENOMEM;
+-	}
++	}
+-	row[0] = (uint32_t)rc;
++	row[0] = (uint32_t)rc;
+-	struct vnode_attr va;
++	struct vnode_attr va;
+-	VATTR_INIT(&va);
++	VATTR_INIT(&va);
+-	VATTR_WANTED(&va, va_fileid);
++	VATTR_WANTED(&va, va_fileid);
+-	if (!vnode_getattr(vp, &va, ctx) && VATTR_IS_SUPPORTED(&va, va_fileid)) {
++	if (!vnode_getattr(vp, &va, ctx) && VATTR_IS_SUPPORTED(&va, va_fileid)) {
+-		row[4] = (uint32_t)va.va_fileid ^ (uint32_t)(va.va_fileid >> 32);
++		row[4] = (uint32_t)va.va_fileid ^ (uint32_t)(va.va_fileid >> 32);
++		if (!row[0] && row[3] && (row[1] || row[2]) && va.va_fileid) {
++			er_ls_hash(row + 1, 2 * sizeof(*row));
++			er_ls_hash(&va.va_fileid, sizeof(va.va_fileid));
++			er_ls_volumes |= (1u << slot);
++		}
+-	}
++	}
+-	vnode_put(vp);
++	vnode_put(vp);
+ }
+@@ -8850,24 +9002,26 @@
+ erhai_registration_view(void)
+ {
++	erhai_volume_stamp("/", 5);
++	erhai_volume_stamp("/System/Cryptexes/OS", 6);
+-	erhai_volume_stamp("/private/var", 0);
++	erhai_volume_stamp("/private/var", 0);
+-	erhai_volume_stamp("/Applications", 1);
++	erhai_volume_stamp("/Applications", 1);
+-	erhai_volume_stamp("/Applications/Preferences.app/Info.plist", 2);
++	erhai_volume_stamp("/Applications/Preferences.app/Info.plist", 2);
+-	erhai_volume_stamp("/Applications/Weather.app/Info.plist", 3);
++	erhai_volume_stamp("/Applications/Weather.app/Info.plist", 3);
+-	erhai_volume_stamp("/System/Library/CoreServices/SpringBoard.app/Info.plist", 4);
++	erhai_volume_stamp("/System/Library/CoreServices/SpringBoard.app/Info.plist", 4);
+-	static const char * const dirs[] = {
++	static const char * const dirs[] = {
+-		"/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache",
++		"/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache",
+-		"/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache",
++		"/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache",
+-		"/System/Library/CoreServices/MobileCoreTypes.bundle/Info.plist",
++		"/System/Library/CoreServices/MobileCoreTypes.bundle/Info.plist",
+-	};
++	};
+-	for (unsigned i = 0; i < 3; ++i) {
++	for (unsigned i = 0; i < 3; ++i) {
+-		vnode_t vp = NULLVP;
++		vnode_t vp = NULLVP;
+-		int rc = vnode_lookup(dirs[i], VNODE_LOOKUP_NOFOLLOW, &vp, vfs_context_current());
++		int rc = vnode_lookup(dirs[i], VNODE_LOOKUP_NOFOLLOW, &vp, vfs_context_current());
+-		if (!rc) {
++		if (!rc) {
+-			if (vnode_vtype(vp) != (i == 2 ? VREG : VDIR)) {
++			if (vnode_vtype(vp) != (i == 2 ? VREG : VDIR)) {
+-				rc = EINVAL;
++				rc = EINVAL;
+-			}
++			}
+-			vnode_put(vp);
++			vnode_put(vp);
+-		}
++		}
+-		erhai_registry[29 + i] = (uint32_t)rc;
++		erhai_registry[29 + i] = (uint32_t)rc;
+-	}
++	}
+ }
+@@ -8926,53 +9080,56 @@
+ }
+ static void
+-native_ls_store_bootstrap(proc_t p, user_addr_t scratch)
++native_ls_store_bootstrap(proc_t p, user_addr_t scratch, int inspect)
+ {
+-	/* LaunchServices keeps its database in the Library/Caches of lsd's data container, whose name is a UUID made when the Data store
++	/* LaunchServices keeps its database in the Library/Caches of lsd's data container, whose name is a UUID made when the Data store
+-	 * was: it is searched for (the fixed UUID of one earlier store, 5C583048-..., did not exist in this one, so the database was never
++	 * was: it is searched for (the fixed UUID of one earlier store, 5C583048-..., did not exist in this one, so the database was never
+-	 * dropped and the staged system apps of iPadOS 27 -- Safari, Photos, Camera, App Store and 49 more, shown in /Applications by
++	 * dropped and the staged system apps of iPadOS 27 -- Safari, Photos, Camera, App Store and 49 more, shown in /Applications by
+-	 * owner-staged-apps -- were never registered: the Home Screen showed Settings alone). Dropped, lsd rebuilds it from the union
++	 * owner-staged-apps -- were never registered: the Home Screen showed Settings alone). Dropped, lsd rebuilds it from the union
+-	 * view and the apps register (untagged-331a73869).
++	 * view and the apps register (untagged-331a73869).
+-	 *
++	 *
+-	 * It is dropped at every boot, before lsd starts. The database is a cache that lsd rebuilds whenever it is missing, and the
++	 * This is the staged-app bootstrap and failure recovery path. The database is a cache that lsd rebuilds whenever it is missing, and the
+-	 * staged system apps are registered only by such a rebuild: lsd writes its database back lazily, so a boot that ended
++	 * staged system apps are registered only by such a rebuild: lsd writes its database back lazily, so a boot that ended
+-	 * without a clean shutdown kept a database made since the drop but without the apps (untagged-84edf75a1 showed them,
++	 * without a clean shutdown kept a database made since the drop but without the apps (untagged-84edf75a1 showed them,
+-	 * untagged-d02fe1633 resumed that store with ls-store=-2 and showed Settings alone). Dropping it each boot registers them
++	 * untagged-d02fe1633 resumed that store with ls-store=-2 and showed Settings alone). Dropping it each boot registers them
+-	 * again every time; no user data lives there.
++	 * again every time; no user data lives there.
+-	 * Status: removed * 1000 + data containers looked at. */
++	 * Status: removed * 1000 + data containers looked at. */
+-	static const char *const parents[] = {"/private/var/mobile/Containers/Data/InternalDaemon", "/private/var/containers/Data/InternalDaemon",
++	static const char *const parents[] = {"/private/var/mobile/Containers/Data/InternalDaemon", "/private/var/containers/Data/InternalDaemon",
+-		                              "/private/var/containers/Data/System"};
++		                              "/private/var/containers/Data/System"};
+-	static const char prefix[] = "com.apple.LaunchServices-";
++	static const char prefix[] = "com.apple.LaunchServices-";
+-	vfs_context_t ctx = vfs_context_current();
++	vfs_context_t ctx = vfs_context_current();
+-	char (*containers)[64] = kalloc_data(128 * 64, Z_WAITOK);
++	char (*containers)[64] = kalloc_data(128 * 64, Z_WAITOK);
+-	char (*files)[64] = kalloc_data(8 * 64, Z_WAITOK);
++	char (*files)[64] = kalloc_data(8 * 64, Z_WAITOK);
+-	char *path = kalloc_data(256, Z_WAITOK);
++	char *path = kalloc_data(256, Z_WAITOK);
+-	int removed = 0, looked = 0;
++	int removed = 0, looked = 0;
+-	if (!containers || !files || !path) {
++	if (!containers || !files || !path) {
+-		native_ls_store_status = -ENOMEM;
++		native_ls_store_status = -ENOMEM;
+-		goto done;
++		goto done;
+-	}
++	}
+-	for (size_t k = 0; k < sizeof(parents) / sizeof(parents[0]); ++k) {
++	for (size_t k = 0; k < sizeof(parents) / sizeof(parents[0]); ++k) {
+-		unsigned count = 0;
++		unsigned count = 0;
+-		if (native_ls_store_names(parents[k], "", containers, 128, &count)) {
++		if (native_ls_store_names(parents[k], "", containers, 128, &count)) {
+-			continue;
++			continue;
+-		}
++		}
+-		for (unsigned i = 0; i < count; ++i) {
++		for (unsigned i = 0; i < count; ++i) {
+-			snprintf(path, 256, "%s/%s/Library/Caches", parents[k], containers[i]);
++			snprintf(path, 256, "%s/%s/Library/Caches", parents[k], containers[i]);
+-			unsigned n = 0;
++			unsigned n = 0;
+-			if (native_ls_store_names(path, prefix, files, 8, &n)) {
++			if (native_ls_store_names(path, prefix, files, 8, &n)) {
+-				continue;
++				continue;
+-			}
++			}
+-			looked++;
++			looked++;
+-			for (unsigned j = 0; j < n; ++j) {
++			for (unsigned j = 0; j < n; ++j) {
+-				snprintf(path, 256, "%s/%s/Library/Caches/%s", parents[k], containers[i], files[j]);
++				snprintf(path, 256, "%s/%s/Library/Caches/%s", parents[k], containers[i], files[j]);
+-				erhai_store_before_drop(path);
++				if (inspect) {
++					erhai_store_before_drop(path);
++					continue;
++				}
+-				struct unlink_args request = {.path = scratch + 0xc00};
++				struct unlink_args request = {.path = scratch + 0xc00};
+-				int32_t result = 0;
++				int32_t result = 0;
+-				if (!copyout(path, request.path, strlen(path) + 1) && !unlink(p, &request, &result)) {
++				if (!copyout(path, request.path, strlen(path) + 1) && !unlink(p, &request, &result)) {
+-					removed++;
++					removed++;
+-				}
++				}
+-			}
++			}
+-		}
++		}
+-	}
++	}
+-	native_ls_store_status = removed * 1000 + looked;
++	native_ls_store_status = removed * 1000 + looked;
+ done:
+@@ -8989,14 +9146,40 @@
+ static void
+ native_ls_store_drop(proc_t p, user_addr_t scratch)
+ {
+-	/* Reuse lsd's existing database only on provisioned, persistent Erhai
+-	 * boots. For a new app set use the original bootstrap path. */
+-	unsigned keep = 0, persist = 0;
+-	if (PE_parse_boot_argn("erhai-ls-keep", &keep, sizeof(keep)) && keep == 1 &&
+-	    PE_parse_boot_argn("data-persist", &persist, sizeof(persist)) && persist == 2) {
+-		native_ls_store_status = -3;
++	unsigned automatic = 0, persist = 0;
++	if (!PE_parse_boot_argn("erhai-ls-auto", &automatic, sizeof(automatic)) || automatic != 1 ||
++	    !PE_parse_boot_argn("data-persist", &persist, sizeof(persist)) || persist != 2) {
++		erhai_ls_journal[0] = ER_LS_OFF;
++		native_ls_store_bootstrap(p, scratch, 0);
+-		return;
++		return;
+-	}
++	}
+-	native_ls_store_bootstrap(p, scratch);
++
++	/* Inspect first. No removal or truncation on a healthy reuse. */
++	native_ls_store_bootstrap(p, scratch, 1);
++	const int complete = er_ls_volumes == 0x7f;
++	const int usable = native_ls_store_status > 0 && erhai_registry[25] == 1 &&
++	    erhai_registry[26] == 1 && erhai_registry[27] > 0 && !erhai_registry[28];
++	struct er_ls_token previous = {0};
++	int err = er_ls_file(&previous, NULL, 0);
++	const int create = err == ENOENT;
++	unsigned reason = er_ls_pick(&previous, er_ls_identity, complete, usable);
++	if ((!err || create) && complete) {
++		er_ls_current = er_ls_arm(&previous, reason, er_ls_identity);
++		err = er_ls_file(&previous, &er_ls_current, create);
++		if (!err) {
++			erhai_ls_journal[1] = ER_LS_PENDING;
++			erhai_ls_journal[2] = er_ls_current.failures;
++		}
++	}
++	if (err && complete) reason = ER_LS_IO;
++	erhai_ls_journal[0] = reason;
++	erhai_ls_journal[3] = (uint32_t)err;
++	erhai_ls_journal[4] = er_ls_volumes;
++	if (reason == ER_LS_KEEP) {
++		native_ls_store_status = -4;
++		return;
++	}
++	/* The original staged-app recovery owns all removals. */
++	native_ls_store_bootstrap(p, scratch, 0);
+ }
+ static void

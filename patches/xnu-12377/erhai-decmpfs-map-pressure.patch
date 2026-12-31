@@ -1,0 +1,51 @@
+--- a/bsd/kern/decmpfs.c
++++ b/bsd/kern/decmpfs.c
+@@ -1773,5 +1773,6 @@
+
+-	uplRemaining = uplSize;
+-	curUplPos = uplPos;
+-	curUplSize = 0;
++	uplRemaining = uplSize;
++	curUplPos = uplPos;
++	curUplSize = 0;
++	user_ssize_t map_limit = MAX_UPL_SIZE_BYTES;
+
+@@ -1781,7 +1782,7 @@
+
+-		/* clip to max upl size */
+-		curUplSize = uplRemaining;
+-		if (curUplSize > MAX_UPL_SIZE_BYTES) {
+-			curUplSize = MAX_UPL_SIZE_BYTES;
+-		}
++		/* clip to max upl size */
++		curUplSize = uplRemaining;
++		if (curUplSize > map_limit) {
++			curUplSize = map_limit;
++		}
+
+@@ -1801,6 +1802,21 @@
+
+-		/* map the upl */
+-		kr = ubc_upl_map(upl, (vm_offset_t*)&data);
+-		if (kr != KERN_SUCCESS) {
+-			commit_upl(upl, 0, curUplSize, UPL_ABORT_FREE_ON_EMPTY, 1);
++		/* map the upl */
++		kr = ubc_upl_map(upl, (vm_offset_t*)&data);
++		if (kr != KERN_SUCCESS) {
++			kern_return_t released = commit_upl(upl, 0, curUplSize, UPL_ABORT_FREE_ON_EMPTY, 1);
++			/* Retry only VA fragmentation. Keep the original offset, UIO and
++			 * verification granule. Bound retries by strictly decreasing the
++			 * mapping size, and retain the smaller bound for this read. */
++			if (kr == KERN_NO_SPACE && released == KERN_SUCCESS) {
++				const size_t unit = MAX(alignment_size, 64UL * 1024);
++				const user_ssize_t smaller = (user_ssize_t)(((size_t)curUplSize / 2) & ~(unit - 1));
++				if (smaller > 0 && smaller < curUplSize) {
++					map_limit = smaller;
++					curUplSize = 0;
++					upl = NULL;
++					pli = NULL;
++					data = NULL;
++					continue;
++				}
++			}
+ #if 0

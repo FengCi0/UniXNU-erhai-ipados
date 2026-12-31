@@ -1,0 +1,41 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8498,2 +8498,5 @@
+ volatile int native_gpu_addon_error = 0;
++volatile int erhai_ifnamer_stage = 0;
++volatile int erhai_ifnamer_status = -1;
++static bool erhai_ifnamer_present;
+ static int
+@@ -8525,3 +8528,3 @@
+ static int
+-native_gpu_addon_write(const char *path, const uint8_t *data, uint64_t size, uint32_t mode, vfs_context_t ctx)
++native_gpu_addon_write_file(const char *path, const uint8_t *data, uint64_t size, uint32_t mode, vfs_context_t ctx)
+ {
+@@ -8561,2 +8564,12 @@
+ }
++static int
++native_gpu_addon_write(const char *path, const uint8_t *data, uint64_t size, uint32_t mode, vfs_context_t ctx)
++{
++	int status = native_gpu_addon_write_file(path, data, size, mode, ctx);
++	/* -1 is the installer's exact content and mode match. */
++	if ((status == 0 || status == -1) && mode == 0644 && !strcmp(path, "/private/var/ngpu/ifnamer/Info.plist")) {
++		erhai_ifnamer_present = true;
++	}
++	return status;
++}
+ /* Creates the missing parent directories of an addon path with the mkdir syscall, /private/var/ngpu itself included (a Data seed
+@@ -9020,2 +9033,14 @@
+ #endif
++	/* This built-in configd plugin has no networking family to match yet.
++	 * Only use a plist successfully installed or compared by this boot. */
++	uint32_t ifnamer = 0;
++	if (PE_parse_boot_argn("erhai-ifnamer", &ifnamer, sizeof(ifnamer)) && ifnamer == 1 &&
++	    erhai_ifnamer_present && !native_gpu_addon_error) {
++		static const char source[] = "/private/var/ngpu/ifnamer";
++		static const char point[] = "/System/Library/SystemConfiguration/InterfaceNamer.bundle";
++		native_gpu_addon_mount(p, scratch, 0x600, source, sizeof(source), point, sizeof(point),
++		    "/System/Library/SystemConfiguration/InterfaceNamer.bundle/_CodeSignature/CodeResources",
++		    "/System/Library/SystemConfiguration/InterfaceNamer.bundle/Info.plist",
++		    &erhai_ifnamer_stage, &erhai_ifnamer_status);
++	}
+ }

@@ -1,0 +1,71 @@
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1646,29 +1646,43 @@
+ {
+-	thread_t self = current_thread();
++	thread_t self = current_thread();
+-	struct task *task = proc_task(p);
++	struct task *task = proc_task(p);
+-	struct uthread *ut;
++	struct uthread *ut;
+-	int error = 0;
++	int error = 0;
+-	bool proc_exiting = false;
++	bool proc_exiting = false;
++
++	/* A fatal default SIGABRT and terminate-with-reason converge here.
++	 * The signal lock has been dropped. Preserve the reason before the
++	 * reference is transferred. Never attribute a sender's stack to SB. */
++	if (__improbable(((rv & 127) == SIGABRT || exit_reason != OS_REASON_NULL) &&
++	    !strcmp(p->p_comm, "SpringBoard") && csproc_get_platform_binary(p))) {
++		extern void boot_log_erhai_exit(int, int, uint32_t, uint64_t, const char *, int)
++		    __attribute__((weak_import));
++		if (&boot_log_erhai_exit) {
++			boot_log_erhai_exit(proc_getpid(p), rv, exit_reason ? exit_reason->osr_namespace : 0,
++			    exit_reason ? exit_reason->osr_code : 0, exit_reason ? exit_reason_get_string_desc(exit_reason) : NULL,
++			    current_proc() == p && current_task() == task);
++		}
++	}
+
+-	/* log-bluetooth=2: why a native Bluetooth daemon left. */
++	/* log-bluetooth=2: why a native Bluetooth daemon left. */
+-	if (!strcmp(p->p_comm, "bluetoothd") || !strcmp(p->p_comm, "BlueTool")) {
++	if (!strcmp(p->p_comm, "bluetoothd") || !strcmp(p->p_comm, "BlueTool")) {
+-		uint32_t bluetooth_log = 0;
++		uint32_t bluetooth_log = 0;
+-		if (PE_parse_boot_argn("log-bluetooth", &bluetooth_log, sizeof(bluetooth_log)) && bluetooth_log >= 2) {
++		if (PE_parse_boot_argn("log-bluetooth", &bluetooth_log, sizeof(bluetooth_log)) && bluetooth_log >= 2) {
+-			extern void sheng_dump_user_backtrace(const char *tag);
++			extern void sheng_dump_user_backtrace(const char *tag);
+-			char *description = exit_reason ? exit_reason_get_string_desc(exit_reason) : NULL;
++			char *description = exit_reason ? exit_reason_get_string_desc(exit_reason) : NULL;
+-			printf("[bluetooth exit] %s[%d] rv=0x%x reason=%u/0x%llx %s\n", p->p_comm, proc_getpid(p), rv,
++			printf("[bluetooth exit] %s[%d] rv=0x%x reason=%u/0x%llx %s\n", p->p_comm, proc_getpid(p), rv,
+-			    exit_reason ? exit_reason->osr_namespace : 0, exit_reason ? exit_reason->osr_code : 0ULL, description ? description : "-");
++			    exit_reason ? exit_reason->osr_namespace : 0, exit_reason ? exit_reason->osr_code : 0ULL, description ? description : "-");
+-			if (current_proc() == p) {
++			if (current_proc() == p) {
+-				sheng_dump_user_backtrace(p->p_comm);
++				sheng_dump_user_backtrace(p->p_comm);
+-				extern void sheng_dump_user_strings(const char *tag);
++				extern void sheng_dump_user_strings(const char *tag);
+-				sheng_dump_user_strings(p->p_comm);
++				sheng_dump_user_strings(p->p_comm);
+-			}
++			}
+-		}
++		}
+-	}
++	}
+-	if (__improbable(sheng_user_exit_hook != NULL) && (rv & 127)) {
++	if (__improbable(sheng_user_exit_hook != NULL) && (rv & 127)) {
+-		sheng_user_exit_hook(proc_getpid(p), rv, exit_reason ? exit_reason->osr_namespace : 0,
++		sheng_user_exit_hook(proc_getpid(p), rv, exit_reason ? exit_reason->osr_namespace : 0,
+-		    exit_reason ? exit_reason->osr_code : 0, p->p_name,
++		    exit_reason ? exit_reason->osr_code : 0, p->p_name,
+-		    exit_reason ? exit_reason_get_string_desc(exit_reason) : NULL);
++		    exit_reason ? exit_reason_get_string_desc(exit_reason) : NULL);
+-	}
++	}
+
+ #if DEVELOPMENT || DEBUG

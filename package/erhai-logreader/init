@@ -1,0 +1,144 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# OPD2413 RAM reader. No USB shell, partition mount or host-selected offsets.
+export PATH=/bin LC_ALL=C
+umask 077
+finish() {
+    /bin/reboot-bootloader
+    while :; do sleep 10; done
+}
+# Only memory-backed kernel interfaces. /run belongs to the initial RAM filesystem.
+mount -t sysfs sysfs /sys || finish
+mount -t devtmpfs devtmpfs /dev || finish
+(sleep 360; /bin/reboot-bootloader) &
+mount -t configfs configfs /sys/kernel/config || finish
+exec </dev/null >/dev/null 2>&1
+
+# sysfs reports start and size in units of 512 bytes even on a 4 KiB UFS device.
+locate() {
+    part=
+    for p in /sys/class/block/sd?15; do
+        [ -f "$p/partition" ] || continue
+        grep -qx 'PARTNAME=userdata' "$p/uevent" || continue
+        grep -qx 'DEVTYPE=partition' "$p/uevent" || continue
+        [ "$(cat "$p/partition")" = 15 ] || continue
+        name=${p##*/}
+        disk=/sys/class/block/${name%15}
+        case "$(readlink -f "$disk/device")" in
+            */[0-9]*:[0-9]*:[0-9]*:0) ;;
+            *) continue ;;
+        esac
+        [ "$(cat "$disk/queue/logical_block_size")" = 4096 ] || continue
+        [ "$(cat "$p/start")" = "$((3617586 * 8))" ] || continue
+        [ "$(cat "$p/size")" = "$((120579273 * 8))" ] || continue
+        [ -b "/dev/$name" ] || continue
+        [ -z "$part" ] || return 2
+        part=/dev/$name
+    done
+    [ -n "$part" ]
+}
+
+# The trusted helper has validated BOTH intervals before either dd can run.
+# Only the fixed table in /run/window supplies these decimal operands.
+take() {
+    [ "$3" -gt 0 ] || { [ "$2" = 0 ] && [ "$4" = 0 ]; return; }
+    [ "$2" -ge "$((120579273 - 8192 - 65536))" ] || return 1
+    [ "$3" -le "$((120579273 - 8192 - $2))" ] || return 1
+    [ "$4" -ge 16 ] && [ "$3" -eq "$((($4 + 4095) / 4096))" ] || return 1
+    dd if="$part" of="/run/$1.blocks" bs=4096 skip="$2" count="$3" || return 1
+    [ "$(wc -c <"/run/$1.blocks")" -eq "$(($3 * 4096))" ] || return 1
+    head -c "$4" <"/run/$1.blocks" >"/run/$1.bin" || return 1
+    : >"/run/$1.blocks"
+    [ "$(wc -c <"/run/$1.bin")" -eq "$4" ] || return 1
+    sha256sum "/run/$1.bin" >"/run/$1.sha"
+}
+item() {
+    [ -s "/run/$1.bin" ] || return 0
+    sum=$(cat "/run/$1.sha") || return 1
+    printf 'ERHAI3C ITEM %s %s %s\n' "$1" "$(wc -c <"/run/$1.bin")" "${sum%% *}" || return 1
+    cat "/run/$1.bin" || return 1
+    printf '\nERHAI3C END\n'
+}
+snapshot() {
+    i=0
+    while :; do
+        locate && break
+        [ "$?" = 1 ] || { error=AMBIGUOUS; return; }
+        i=$((i + 1))
+        [ "$i" -lt 40 ] || { error=GEOMETRY; return; }
+        sleep 1
+    done
+    # Fixed window first. All output paths are in the RAM filesystem.
+    dd if="$part" of=/run/window bs=4096 skip=$((120579273 - 8192)) count=8192 ||
+        { error=READ; return; }
+    [ "$(wc -c </run/window)" -eq 33554432 ] || { error=SHORT; return; }
+    plan=$(/bin/bounds </run/window) || { error=HEADER; return; }
+    set -- $plan
+    [ "$#" -eq 6 ] || { error=HEADER; return; }
+    take export "$1" "$2" "$3" && take diag "$4" "$5" "$6" || { error=REGION; return; }
+    digest=$(sha256sum /run/window) || { error=HASH; return; }
+    digest=${digest%% *}
+    gzip -1 -c /run/window >/run/window.gz || { error=COMPRESS; return; }
+    length=$(wc -c </run/window.gz)
+}
+
+gadget() {
+    g=/sys/kernel/config/usb_gadget/erhailog
+    mkdir -p "$g/strings/0x409" "$g/configs/c.1/strings/0x409" "$g/functions/acm.GS0" || return 1
+    echo 0x1d6b >"$g/idVendor"
+    echo 0x0104 >"$g/idProduct"
+    echo ERHAI3CLOG >"$g/strings/0x409/serialnumber"
+    echo 'Erhai RAM Log Reader' >"$g/strings/0x409/product"
+    echo 'UniXNU' >"$g/strings/0x409/manufacturer"
+    echo 'Read-only log' >"$g/configs/c.1/strings/0x409/configuration"
+    echo 100 >"$g/configs/c.1/MaxPower"
+    ln -s "$g/functions/acm.GS0" "$g/configs/c.1/acm.GS0" || return 1
+    # Allow orientation negotiation to finish before binding, as on the Erhai installer.
+    i=0
+    while [ ! -e /sys/class/typec/port0-partner ] && [ "$i" -lt 15 ]; do
+        sleep 1; i=$((i + 1))
+    done
+    for r in /sys/class/usb_role/*/role; do
+        [ -e "$r" ] && [ "$(cat "$r")" != device ] && echo device >"$r"
+    done
+    i=0
+    while [ "$i" -lt 30 ]; do
+        for u in /sys/class/udc/*; do
+            [ -d "$u" ] && echo "${u##*/}" >"$g/UDC" && return 0
+        done
+        sleep 1; i=$((i + 1))
+    done
+    return 1
+}
+
+# Only the two literal protocol words are accepted. A reconnect reuses the RAM snapshot.
+serve() {
+    stty raw -echo || return
+    while :; do
+        printf '\nERHAI3C READY\n' || return
+        IFS= read -r -t 2 -n 96 token || continue
+        [ "$token" = 'GET ERHAI3C' ] || continue
+        if [ -n "$error" ]; then
+            printf 'ERHAI3C ERROR %s\n' "$error"
+            sleep 2
+            finish
+        fi
+        printf 'ERHAI3C DATA %s %s\n' "$length" "$digest" || return
+        cat /run/window.gz || return
+        printf '\nERHAI3C END\n' || return
+        item export && item diag || return
+        IFS= read -r -t 45 -n 96 token || continue
+        if [ "$token" = "ACK $digest" ]; then
+            printf 'ERHAI3C RETURN\n'
+            sleep 1
+            finish
+        fi
+    done
+}
+error=
+snapshot
+gadget || finish
+while :; do
+    if [ -c /dev/ttyGS0 ]; then serve </dev/ttyGS0 >/dev/ttyGS0; fi
+    sleep 1
+done

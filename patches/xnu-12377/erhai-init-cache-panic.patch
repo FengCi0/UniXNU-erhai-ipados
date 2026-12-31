@@ -1,0 +1,114 @@
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -1214,2 +1214,6 @@
+
++/* PID 1 diagnostic counters. No paths, map contents or addresses. */
++volatile unsigned erhai_init_checks, erhai_init_files, erhai_init_mappings;
++volatile int erhai_init_check_errno;
++
+ /*
+@@ -1352,3 +1356,7 @@
+
+-	return error;
++	if (proc_getpid(p) == 1) {
++		erhai_init_check_errno = error;
++		erhai_init_checks++;
++	}
++	return error;
+ }
+@@ -2280,7 +2288,10 @@
+
+-	if (proc_getpid(p) == 1) {
+-		erhai_init_cache_stage = 1;
+-	}
+-	files_count = uap->files_count;
+-	mappings_count = uap->mappings_count;
++	if (proc_getpid(p) == 1) {
++		erhai_init_files = uap->files_count;
++		erhai_init_mappings = uap->mappings_count;
++		erhai_init_cache_map_result = 0;
++		erhai_init_cache_stage = 1;
++	}
++	files_count = uap->files_count;
++	mappings_count = uap->mappings_count;
+
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -2042,31 +2042,48 @@
+
+-	if (p == initproc) {
+-		if (strnstr(p->p_name, "preinit", sizeof(p->p_name))) {
+-			prefix_str = "LTE preinit process exited";
+-		} else if (initproc_spawned) {
+-			prefix_str = "initproc exited";
+-		} else {
+-			prefix_str = "initproc failed to start";
+-		}
+-	} else {
+-		/* For processes that aren't launchd, just use the process name and pid */
+-		snprintf(prefix_str_buf, sizeof(prefix_str_buf), "%s[%d] exited", p->p_name, proc_getpid(p));
+-		boot_progress_critical_exit(proc_getpid(p), prefix_str_buf, sizeof(prefix_str_buf));
+-		prefix_str = prefix_str_buf;
+-	}
+-
+-	proc_crash_coredump(p);
+-
+-	sync(p, (void *)NULL, (int *)NULL);
+-	const uint64_t panic_options_mask = DEBUGGER_OPTION_INITPROC_PANIC | DEBUGGER_OPTION_USERSPACE_INITIATED_PANIC;
+-
+-	if (p->p_exit_reason == OS_REASON_NULL) {
+-		panic_with_options(0, NULL, panic_options_mask, "%s -- no exit reason available -- (signal %d, exit status %d %s)",
+-		    prefix_str, WTERMSIG(rv), WEXITSTATUS(rv), ((proc_getcsflags(p) & CS_KILLED) ? "CS_KILLED" : ""));
+-	} else {
+-		panic_with_options(0, NULL, panic_options_mask, "%s %s -- exit reason namespace %d subcode 0x%llx description: %." LAUNCHD_PANIC_REASON_STRING_MAXLEN "s",
+-		    ((proc_getcsflags(p) & CS_KILLED) ? "CS_KILLED" : ""),
+-		    prefix_str, p->p_exit_reason->osr_namespace, p->p_exit_reason->osr_code,
+-		    exit_reason_desc ? exit_reason_desc : "none");
+-	}
++	if (p == initproc) {
++		if (strnstr(p->p_name, "preinit", sizeof(p->p_name))) {
++			prefix_str = "LTE preinit process exited";
++		} else if (initproc_spawned) {
++			prefix_str = "initproc exited";
++		} else {
++			/* The GPU overlay starts after PID 1. Keep the original panic
++			 * reason, even if the early shared-cache setup never returned. */
++			extern volatile int native_owner_cache_stage, native_owner_cache_status;
++			extern volatile int native_cryptex_os_stage, native_cryptex_os_status;
++			extern volatile uint64_t native_ufs_block_failures __attribute__((weak_import));
++			extern volatile uint32_t native_ufs_integrity_failures __attribute__((weak_import));
++			extern volatile unsigned erhai_init_checks, erhai_init_files, erhai_init_mappings;
++			extern volatile unsigned erhai_init_cache_stage;
++			extern volatile int erhai_init_check_errno, erhai_init_cache_result, erhai_init_cache_map_result;
++			snprintf(prefix_str_buf, sizeof(prefix_str_buf),
++			    "SYS %d/%d CRY %d/%d UFS %llu/%u CHK %u/%d FILE %u/%u MAP %u/%d/%d\ninitproc failed to start",
++			    native_owner_cache_stage, native_owner_cache_status,
++			    native_cryptex_os_stage, native_cryptex_os_status,
++			    (unsigned long long)(&native_ufs_block_failures ? native_ufs_block_failures : 0),
++			    &native_ufs_integrity_failures ? native_ufs_integrity_failures : 0,
++			    erhai_init_checks, erhai_init_check_errno, erhai_init_files, erhai_init_mappings,
++			    erhai_init_cache_stage, erhai_init_cache_result, erhai_init_cache_map_result);
++			prefix_str = prefix_str_buf;
++		}
++	} else {
++		/* For processes that aren't launchd, just use the process name and pid */
++		snprintf(prefix_str_buf, sizeof(prefix_str_buf), "%s[%d] exited", p->p_name, proc_getpid(p));
++		boot_progress_critical_exit(proc_getpid(p), prefix_str_buf, sizeof(prefix_str_buf));
++		prefix_str = prefix_str_buf;
++	}
++
++	proc_crash_coredump(p);
++
++	sync(p, (void *)NULL, (int *)NULL);
++	const uint64_t panic_options_mask = DEBUGGER_OPTION_INITPROC_PANIC | DEBUGGER_OPTION_USERSPACE_INITIATED_PANIC;
++
++	if (p->p_exit_reason == OS_REASON_NULL) {
++		panic_with_options(0, NULL, panic_options_mask, "%s -- no exit reason available -- (signal %d, exit status %d %s)",
++		    prefix_str, WTERMSIG(rv), WEXITSTATUS(rv), ((proc_getcsflags(p) & CS_KILLED) ? "CS_KILLED" : ""));
++	} else {
++		panic_with_options(0, NULL, panic_options_mask, "%s %s -- exit reason namespace %d subcode 0x%llx description: %." LAUNCHD_PANIC_REASON_STRING_MAXLEN "s",
++		    ((proc_getcsflags(p) & CS_KILLED) ? "CS_KILLED" : ""),
++		    prefix_str, p->p_exit_reason->osr_namespace, p->p_exit_reason->osr_code,
++		    exit_reason_desc ? exit_reason_desc : "none");
++	}
+ }

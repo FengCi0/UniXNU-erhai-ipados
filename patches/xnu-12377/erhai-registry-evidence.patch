@@ -1,0 +1,138 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8772,2 +8772,104 @@
+ #include <sys/dirent.h>
++/* Stage 3C-8. Read-only identity evidence, never a cache-reuse override.
++ * Do not retain vnode references, UUIDs, file names or database contents. */
++uint32_t erhai_registry[32];
++extern volatile uint32_t erhai_registry_ready;
++
++static void
++erhai_volume_stamp(const char *path, unsigned slot)
++{
++	vfs_context_t ctx = vfs_context_current();
++	vnode_t vp = NULLVP;
++	uint32_t *row = &erhai_registry[slot * 5];
++	int rc = vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
++	if (rc) {
++		row[0] = (uint32_t)rc;
++		return;
++	}
++	mount_t mp = vnode_mount(vp);
++	struct vfsstatfs *sp = vfs_statfs(mp);
++	row[1] = (uint32_t)sp->f_fsid.val[0];
++	row[2] = (uint32_t)sp->f_fsid.val[1];
++	struct vfs_attr *attr = kalloc_data(sizeof(*attr), Z_WAITOK | Z_ZERO);
++	if (attr) {
++		VFSATTR_INIT(attr);
++		VFSATTR_WANTED(attr, f_uuid);
++		rc = vfs_getattr(mp, attr, ctx);
++		if (!rc && VFSATTR_IS_SUPPORTED(attr, f_uuid)) {
++			uint32_t tag = 2166136261u, any = 0;
++			for (unsigned j = 0; j < sizeof(attr->f_uuid); ++j) {
++				any |= attr->f_uuid[j];
++				tag = (tag ^ attr->f_uuid[j]) * 16777619u;
++			}
++			row[3] = any ? tag : 0;
++		} else if (!rc) {
++			rc = ENOTSUP;
++		}
++		kfree_data(attr, sizeof(*attr));
++	} else {
++		rc = ENOMEM;
++	}
++	row[0] = (uint32_t)rc;
++	struct vnode_attr va;
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_fileid);
++	if (!vnode_getattr(vp, &va, ctx) && VATTR_IS_SUPPORTED(&va, va_fileid)) {
++		row[4] = (uint32_t)va.va_fileid ^ (uint32_t)(va.va_fileid >> 32);
++	}
++	vnode_put(vp);
++}
++
++static void
++erhai_store_before_drop(const char *path)
++{
++	const size_t len = strlen(path);
++	if (len < 8 || strcmp(path + len - 8, ".csstore")) {
++		return;
++	}
++	++erhai_registry[25];
++	vnode_t vp = NULLVP;
++	vfs_context_t ctx = vfs_context_current();
++	int rc = vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
++	if (!rc) {
++		struct vnode_attr va;
++		VATTR_INIT(&va);
++		VATTR_WANTED(&va, va_data_size);
++		rc = vnode_vtype(vp) != VREG ? EINVAL : vnode_getattr(vp, &va, ctx);
++		if (!rc && VATTR_IS_SUPPORTED(&va, va_data_size) && va.va_data_size > 0) {
++			++erhai_registry[26];
++			erhai_registry[27] = (uint32_t)(va.va_data_size >> 10);
++		}
++		vnode_put(vp);
++	}
++	if (rc) {
++		erhai_registry[28] = (uint32_t)rc;
++	}
++}
++
++static void
++erhai_registration_view(void)
++{
++	erhai_volume_stamp("/private/var", 0);
++	erhai_volume_stamp("/Applications", 1);
++	erhai_volume_stamp("/Applications/Preferences.app/Info.plist", 2);
++	erhai_volume_stamp("/Applications/Weather.app/Info.plist", 3);
++	erhai_volume_stamp("/System/Library/CoreServices/SpringBoard.app/Info.plist", 4);
++	static const char * const dirs[] = {
++		"/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache",
++		"/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache",
++		"/System/Library/CoreServices/MobileCoreTypes.bundle/Info.plist",
++	};
++	for (unsigned i = 0; i < 3; ++i) {
++		vnode_t vp = NULLVP;
++		int rc = vnode_lookup(dirs[i], VNODE_LOOKUP_NOFOLLOW, &vp, vfs_context_current());
++		if (!rc) {
++			if (vnode_vtype(vp) != (i == 2 ? VREG : VDIR)) {
++				rc = EINVAL;
++			}
++			vnode_put(vp);
++		}
++		erhai_registry[29 + i] = (uint32_t)rc;
++	}
++}
++
+ volatile int native_ls_store_status = -1;
+@@ -8865,11 +8967,12 @@
+-				snprintf(path, 256, "%s/%s/Library/Caches/%s", parents[k], containers[i], files[j]);
++				snprintf(path, 256, "%s/%s/Library/Caches/%s", parents[k], containers[i], files[j]);
+-				struct unlink_args request = {.path = scratch + 0xc00};
+-				int32_t result = 0;
+-				if (!copyout(path, request.path, strlen(path) + 1) && !unlink(p, &request, &result)) {
+-					removed++;
+-				}
+-			}
+-		}
+-	}
+-	native_ls_store_status = removed * 1000 + looked;
++				erhai_store_before_drop(path);
++				struct unlink_args request = {.path = scratch + 0xc00};
++				int32_t result = 0;
++				if (!copyout(path, request.path, strlen(path) + 1) && !unlink(p, &request, &result)) {
++					removed++;
++				}
++			}
++		}
++	}
++	native_ls_store_status = removed * 1000 + looked;
+ done:
+@@ -9003,3 +9106,5 @@
+-	native_gestalt_cache_drop(p, scratch);
++	native_gestalt_cache_drop(p, scratch);
+-	native_ls_store_drop(p, scratch);
++	erhai_registration_view();
++	native_ls_store_drop(p, scratch);
++	os_atomic_store(&erhai_registry_ready, 1u, release);
+ #if !XNU_TARGET_OS_OSX

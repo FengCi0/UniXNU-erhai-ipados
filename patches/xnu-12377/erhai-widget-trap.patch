@@ -1,0 +1,88 @@
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1519,40 +1519,47 @@ handle_user_breakpoint
+ {
+-	exception_type_t           exception = EXC_BREAKPOINT;
+-	mach_exception_data_type_t codes[2]  = {EXC_ARM_BREAKPOINT};
+-	mach_msg_type_number_t     numcodes  = 2;
+-
+-	boot_progress_user_breakpoint(state, esr);
+-	if (ESR_EC(esr) == ESR_EC_BRK_AARCH64) {
+-		/*
+-		 * Consult the trap labels we know about to decide whether userspace
+-		 * should be given the opportunity to handle the exception.
+-		 */
+-		uint16_t brk_label = ISS_BRK_COMMENT(esr);
+-		const struct user_brk_label_range_descriptor* descriptor = find_user_brk_descriptor_by_comment(brk_label);
+-		/*
+-		 * Note it's no problem if we don't recognize the label.
+-		 * In this case we'll just go through normal exception delivery.
+-		 */
+-		if (descriptor != NULL) {
+-			exception |= EXC_MAY_BE_UNRECOVERABLE_BIT;
+-
+-#if __has_feature(ptrauth_calls)
+-			/*
+-			 * We have additional policy specifically for PAC violations.
+-			 * To make the rest of the code easier to follow, don't set
+-			 * EXC_MAY_BE_UNRECOVERABLE_BIT here and just set EXC_PTRAUTH_BIT instead.
+-			 * Conceptually a PAC failure is absolutely 'maybe unrecoverable', but it's
+-			 * not really worth excising the discrepency from the plumbing.
+-			 */
+-			if (descriptor->base == PTRAUTH_TRAP_START) {
+-				exception &= ~(EXC_MAY_BE_UNRECOVERABLE_BIT);
+-				exception |= EXC_PTRAUTH_BIT;
+-			}
+-#endif /* __has_feature(ptrauth_calls) */
+-		}
+-	}
+-
+-	codes[1] = get_saved_state_pc(state);
+-	exception_triage(exception, codes, numcodes);
+-	__builtin_unreachable();
++	exception_type_t           exception = EXC_BREAKPOINT;
++	mach_exception_data_type_t codes[2]  = {EXC_ARM_BREAKPOINT};
++	mach_msg_type_number_t     numcodes  = 2;
++
++	boot_progress_user_breakpoint(state, esr);
++	if (ESR_EC(esr) == ESR_EC_BRK_AARCH64) {
++		/*
++		 * Consult the trap labels we know about to decide whether userspace
++		 * should be given the opportunity to handle the exception.
++		 */
++		uint16_t brk_label = ISS_BRK_COMMENT(esr);
++		const struct user_brk_label_range_descriptor* descriptor = find_user_brk_descriptor_by_comment(brk_label);
++		/*
++		 * Note it's no problem if we don't recognize the label.
++		 * In this case we'll just go through normal exception delivery.
++		 */
++		if (descriptor != NULL) {
++			exception |= EXC_MAY_BE_UNRECOVERABLE_BIT;
++
++#if __has_feature(ptrauth_calls)
++			/*
++			 * We have additional policy specifically for PAC violations.
++			 * To make the rest of the code easier to follow, don't set
++			 * EXC_MAY_BE_UNRECOVERABLE_BIT here and just set EXC_PTRAUTH_BIT instead.
++			 * Conceptually a PAC failure is absolutely 'maybe unrecoverable', but it's
++			 * not really worth excising the discrepency from the plumbing.
++			 */
++			if (descriptor->base == PTRAUTH_TRAP_START) {
++				exception &= ~(EXC_MAY_BE_UNRECOVERABLE_BIT);
++				exception |= EXC_PTRAUTH_BIT;
++			}
++#endif /* __has_feature(ptrauth_calls) */
++		}
++	}
++
++	codes[1] = get_saved_state_pc(state);
++#if DEVELOPMENT || DEBUG
++	extern void erhai_widget_breakpoint(void *, uint64_t, uint32_t, uint64_t, uint64_t)
++	    __attribute__((weak_import));
++	if (&erhai_widget_breakpoint) {
++		erhai_widget_breakpoint(state, esr, exception, codes[0], codes[1]);
++	}
++#endif
++	exception_triage(exception, codes, numcodes);
++	__builtin_unreachable();
+ }

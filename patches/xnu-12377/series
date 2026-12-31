@@ -1,0 +1,46 @@
+# Device patch series for OnePlus Pad 2 Pro (erhai / SM8750) on xnu-12377.121.6 / iPadOS 27.0.1 (24A446).
+# Curated from UniXNU-sheng (excluding SM8550-specific single-prime sheng-edge-prime-cpu.patch;
+# SM8750 Aff2 MPIDR masking is supplied by UniXNU arch:patches/xnu/series arm64-aff2-mpidr-and-16cpus.patch).
+zzye-sheng-cpu-idle.patch
+zzyf-sheng-amp.patch
+source-storage-runtime.patch
+zzzz-sheng-ipados27-bringup.patch
+vmwait-dyld-pager-source-release.patch
+zzzzzz-sheng-latency-trace.patch
+zzzzzzzz-sheng-exit-latency.patch
+zzzzzzzzz-sheng-unnest-trace.patch
+sheng-wifi-launchd-cache.patch
+sheng-bluetooth-runtime.patch
+sheng-main-thread-profile.patch
+sheng-cache-input-diagnostic.patch
+sheng-bluetooth-exit-diagnostic.patch
+zzzzzzzzzz-sheng-sigp-reinit-assert.patch
+sheng-appsync-runtime.patch
+sheng-appsync-user-trust.patch
+zzzzzzzzzzz-sheng-edge-matrix.patch
+zzzzzz-sheng-bsd-checkpoints.patch
+sheng-bootstrap-checkpoints.patch
+sheng-headless-startup-checkpoints.patch
+sheng-startup-failure-log.patch
+sheng-process-exit-log.patch
+sheng-platform-sleep.patch
+sheng-psci-idle.patch
+# Excluded: SM8550 1+2+2+3 scheduler tuning (depends on excluded sheng-edge-prime-cpu.patch
+# `sheng_try_takeover_prime` and hardcodes A715 cpu3-4 / A710 cpu5-6 / X3 cpu7 masks).
+# Actual ARM64 CCIDX cache-info support is already applied by arch:patches/xnu/series (arm64-ccidx-cache-info.patch).
+# sheng-cpu-sched-ccidx.patch
+sheng-tmp-dyld-initial-page-workaround.patch
+erhai-init-cache-observation.patch
+erhai-init-cache-panic.patch
+erhai-init-cache-io.patch
+erhai-widget-footprint.patch
+erhai-decmpfs-map-pressure.patch
+erhai-ls-persist.patch
+erhai-union-root-refs.patch
+erhai-widget-trap.patch
+erhai-interface-namer.patch
+erhai-registry-evidence.patch
+erhai-ls-guard.patch
+erhai-diag-shutdown.patch
+erhai-ls-probe.patch
+erhai-system-events.patch

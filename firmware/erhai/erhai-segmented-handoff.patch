@@ -1,0 +1,112 @@
+--- a/tree/drivers/DarwinBoot/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/tree/drivers/DarwinBoot/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -62,6 +62,31 @@
+ UINT64 EFIAPI DarwinCurrentEl (VOID);
+ VOID EFIAPI DarwinEnter (UINT64 Args, UINT64 Entry, UINT64 Memory, UINT64 Size, UINT64 VideoBase, UINT64 VideoBytes);
+ VOID EFIAPI DarwinFlush (UINT64 Memory, UINT64 Size);
++// This staged loader is used only for Erhai. The independent guard in
++// a timed RAM boot must stay armed while caches are cleaned for XNU.
++STATIC VOID ErhaiTimerFeed (BOOLEAN Timed)
++{
++  if (!Timed) { return; }
++  register UINT64 x0 __asm__("x0") = 0x86000007U;
++  register UINT64 x1 __asm__("x1") = 0;
++  register UINT64 x2 __asm__("x2") = 0;
++  register UINT64 x3 __asm__("x3") = 0;
++  __asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) ::
++      "memory", "x4","x5","x6","x7","x8","x9","x10","x11","x12","x13","x14","x15","x16","x17");
++}
++
++STATIC VOID ErhaiCleanRun (UINT64 Base, UINT64 Bytes, BOOLEAN Timed)
++{
++  if (!Timed) { DarwinFlush (Base,Bytes); return; }
++  while (Bytes) {
++    UINT64 n=Bytes>0x20000000ULL ? 0x20000000ULL : Bytes;
++    ErhaiTimerFeed (TRUE);
++    DarwinFlush (Base,n);
++    Base+=n;
++    Bytes-=n;
++  }
++}
++
+
+ #define READ_SYSREG(Name)  ({ UINT64 Value_; __asm__ volatile ("mrs %0, " #Name : "=r" (Value_)); Value_; })
+
+@@ -916,7 +941,26 @@
+     Inputs[DARWIN_INPUT_INITRD].Size = Request->RamdiskSize;
+     Inputs[DARWIN_INPUT_INITRD].State = DARWIN_INPUT_LOCATED | DARWIN_INPUT_VERIFIED;
+   }
+-  if ((Tree == 0) || !DarwinFdtInitrd ((CONST UINT8 *)(UINTN)Tree, &Start, &End)) { return; }
++  // OPD2413 packages UNXNFAT1 after the FD; the FDT initrd can be
++  // empty or stale. Require the same mailbox as UniXNURamDiskDxe and
++  // keep the normal block-device first/last sector comparison below.
++  {
++    CONST UINT64 BoxAddress = 0xA70FF000ULL;
++    CONST UINT64 *Box = (CONST UINT64 *)(UINTN)BoxAddress;
++    if (DarwinReadableRamRun (Map, MapSize, Stride, BoxAddress, 24) != 24) { return; }
++    if (Box[0] != 0x314B44524E584E55ULL) {
++      if ((Tree == 0) || !DarwinFdtInitrd ((CONST UINT8 *)(UINTN)Tree, &Start, &End)) { return; }
++    } else {
++    Start = Box[1];
++    if (Box[0] != 0x314B44524E584E55ULL ||
++        Start < 0x80000000ULL || Start >= 0x100000000ULL || (Start & 7ULL) != 0 ||
++        Box[2] < 4096 || Box[2] > 0x10000000ULL || (Box[2] & 4095ULL) != 0 ||
++        Box[2] > 0x100000000ULL - Start ||
++        DarwinReadableRamRun (Map, MapSize, Stride, Start, Box[2]) != Box[2] ||
++        CompareMem ((CONST VOID *)(UINTN)Start, "UNXNFAT1", 8) != 0) { return; }
++    End = Start + Box[2];
++    }
++  }
+   RawSize = End - Start;
+   if ((RawSize == 0) || (DarwinReadableRamRun (Map, MapSize, Stride, Start, RawSize) < RawSize)) { return; }
+   if (DarwinPackedFatGeometry ((CONST UINT8 *)(UINTN)Start, RawSize, &LogicalBytes, &ChunkCount)) {
+@@ -1027,6 +1071,7 @@
+   UINT64                          UnusedPilBytes;
+   DARWIN_PHYS_RANGE               UnusedPil[8];
+   UINTN                           UnusedPilCount;
++  BOOLEAN                         ErhaiTimed;
+
+   (VOID)This;
+   if ((Request == NULL) || (Request->Volume == NULL) || (Request->KernelPath == NULL)) { return EFI_INVALID_PARAMETER; }
+@@ -1069,6 +1114,8 @@
+   if (EFI_ERROR (Status)) { return Status; }
+   Status = Fs->OpenVolume (Fs, &Root);
+   if (EFI_ERROR (Status)) { return Status; }
++  ErhaiTimed = DarwinBootArgDisabled (CommandLine, "autoreset=105");
++  ErhaiTimerFeed (ErhaiTimed);
+   Status = ReadFile (Root, Request->KernelPath, KERNEL_LIMIT, &Image, &ImageSize);
+   if (EFI_ERROR (Status)) { goto Fail; }
+   Status = ParseKernel (Image, ImageSize, &Kernel);
+@@ -1289,7 +1336,9 @@
+                           !DarwinBootArgDisabled (CommandLine, "payload-disk-outside=0");
+   OutsideBootServices = (OutsideOffset != MAX_UINTN) &&
+                         !DarwinBootArgDisabled (CommandLine, "outside-bs=0");
+-  if (OutsideBootServices && (Inputs[DARWIN_INPUT_PAYLOAD_DISK].Size == 0)) {
++  if (OutsideBootServices &&
++      (Inputs[DARWIN_INPUT_PAYLOAD_DISK].Size == 0 ||
++       (Inputs[DARWIN_INPUT_PAYLOAD_DISK].State & DARWIN_INPUT_VERIFIED) == 0)) {
+     Print (L"DARWINBOOT: payload disk not located; disabling outside-bs for safety\n");
+     OutsideBootServices = FALSE;
+   }
+@@ -1449,6 +1498,7 @@
+       DEBUG ((DEBUG_ERROR, "EBS FAIL(DescribeWindow): status=0x%lx attempt=%lu map=0x%lx cap=0x%lx\n", (UINT64)Status, (UINT64)Attempt, (UINT64)MapSize, (UINT64)Capacity));
+       CpuDeadLoop ();
+     }
++    ErhaiTimerFeed (ErhaiTimed);
+     Status = gBS->ExitBootServices (mImage, Key);
+     if (!EFI_ERROR (Status)) {
+       if (Excluded == NULL) {
+@@ -1459,10 +1509,11 @@
+       // range is not touched: the firmware may not even map it.
+       Cursor = Address + HeadSize;
+       for (Index = 0; Index < ExcludedCount; Index++) {
+-        if (DarwinRangeBase (Excluded, Index) > Cursor) { DarwinFlush (Cursor, DarwinRangeBase (Excluded, Index) - Cursor); }
++        if (DarwinRangeBase (Excluded, Index) > Cursor) { ErhaiCleanRun (Cursor, DarwinRangeBase (Excluded, Index) - Cursor, ErhaiTimed); }
+         Cursor = DarwinRangeBase (Excluded, Index) + DarwinRangeSize (Excluded, Index);
+       }
+-      if (Address + WindowSize > Cursor) { DarwinFlush (Cursor, Address + WindowSize - Cursor); }
++      if (Address + WindowSize > Cursor) { ErhaiCleanRun (Cursor, Address + WindowSize - Cursor, ErhaiTimed); }
++      ErhaiTimerFeed (ErhaiTimed);
+       DarwinEnter (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, HeadSize, Video[0], Video[2] * Video[4]);
+       CpuDeadLoop ();
+     }

@@ -1,0 +1,42 @@
+# UniXNU Format-2 feeds for OnePlus Pad 2 Pro (erhai / OPD2413, SM8750) on iPadOS 27.0.1 (24A446).
+# Relative `local` paths resolve against this device repository (UniXNU schema_version = 2).
+
+# Self-contained SM8750 SoC layer (DTS, XNU patches, Sm8750Platform & Adreno 830 kernel driver).
+[[source]]
+kind = "soc"
+name = "sm8750"
+local = "soc/sm8750-common"
+
+# Board-adapted UFS storage driver: UniXNU/ShengUfs VerifiedRoot + OS/SystemOS windows
+# updated with SM8750 GCC clock offsets and 1 MiB apps_smmu geometry (0x15000000 + 0x100000).
+[[source]]
+kind = "driver"
+name = "ShengUfs"
+git = "https://github.com/UniXNU/ShengUfs.git"
+commit = "d9cdb02c6294df6e854d40292588055e1427ff66"
+local = "drivers/ShengUfs"
+
+# Direct Adreno 830 NativeMetal userspace Metal bundle (AIR -> NIR -> IR3 -> PM4, a830-direct).
+[[source]]
+kind = "driver"
+name = "NativeMetal"
+git = "https://github.com/deanu/NativeMetal-A830.git"
+commit = "9cf9cce8440de82f64b6d6289ba55982a0607620"
+
+# Public Apple IOStorageFamily-337.100.1 source API used by build-sheng-source-storage.py.
+[[source]]
+kind = "refer"
+name = "IOStorageFamily"
+git = "https://github.com/apple-oss-distributions/IOStorageFamily.git"
+ref = "IOStorageFamily-337.100.1"
+commit = "7edb88fbae296fb7c8ce2f64e115e116e566d51c"
+
+# Catalog transitive dependency of NativeMetal -> Adreno740 in UniXNU/components.toml.
+# Explicit `path` is required because components.py omits the subdirectory for mono-repo kits;
+# Sm8550Platform sources are never compiled on SM8750 (erhai uses soc/sm8750-common/kits/Sm8750Platform).
+[[source]]
+kind = "kit"
+name = "Sm8550Platform"
+git = "https://github.com/UniXNU/UniXNU-sm8550-common.git"
+commit = "507be685956d29a7e0f256f44547b732618c5375"
+path = "kits/Sm8550Platform"

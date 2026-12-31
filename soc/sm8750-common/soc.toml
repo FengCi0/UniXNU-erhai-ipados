@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Self-contained SM8750 (Snapdragon 8 Elite / Sun) SoC descriptor for UniXNU Format-2.
+schema_version = 2
+
+[soc]
+name = "sm8750"
+description = "Qualcomm SM8750 (Snapdragon 8 Elite)"
+source_repository = "https://github.com/yzddmr6/onepluspad-2pro-macos"
+source_revision = "f28ed30f854dd3304d0c65c71bffe3bf76ce8f70"
+
+[components]
+include = ["ArmCpu", "ArmDTPlatform", "NativeMetal", "QcomIris", "NativeIOA2Audio"]

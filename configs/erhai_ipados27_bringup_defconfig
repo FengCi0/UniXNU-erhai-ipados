@@ -1,0 +1,30 @@
+# OnePlus Pad 2 Pro (erhai / OPD2413, SM8750) — Safe First-Boot Bring-Up Profile
+# CPU GOP framebuffer + UFS VerifiedRoot + Touch/Buttons + Ramoops/UFS logging, without GPU handoff.
+# Use this profile first on a fresh tablet to verify UEFI -> DarwinBoot -> XNU 4K -> UFS root -> SpringBoard.
+CONFIG_XNU_BUILD_ARCHIVES=y
+CONFIG_XNU_ARM64_16K_PAGES=n
+CONFIG_XNU_NATIVE_CS_HASH_CACHE=y
+CONFIG_XNU_EXTRA_CFLAGS="-Os -Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding"
+CONFIG_XNU_CRYPTO_BOOTSTRAP="source"
+CONFIG_XNU_DT_PANIC_REGION=y
+CONFIG_XNU_ARMVIRT_PLATFORM=n
+CONFIG_XNU_KERNEL_CHAINED_FIXUPS=y
+CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/sheng-source-storage/libShengSourceStorage.a"
+
+CONFIG_XNU_SOURCE_STORAGE=y
+CONFIG_XNU_SOURCE_STORAGE_TABLES="userdata"
+CONFIG_XNU_SOURCE_STORAGE_POLICIES="OS,SystemOS"
+CONFIG_XNU_OWNER_ROOT_AUDIT=y
+CONFIG_XNU_OWNER_ROOT_TRUST=y
+CONFIG_XNU_NATIVE_RAM_BLOCK=y
+CONFIG_XNU_OWNER_CACHE_MOUNT=y
+CONFIG_XNU_OWNER_CACHE_STARTUP=y
+CONFIG_XNU_OWNER_BOOT_MANIFEST=y
+CONFIG_XNU_OWNER_DATA_MOUNT=y
+CONFIG_XNU_OWNER_UNION_SYSTEMOS=y
+CONFIG_XNU_OWNER_DATA_VOLUME_UUID="7E4B68F1-5A3D-4F2C-9E12-8A0E2413C340"
+
+CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y
+# Kept =y so UniXNU's runtime ABI check passes; `package.sh --bringup` sets ERHAI_GPU_STUB_ONLY=1
+# (stub ErhaiGpuPlatform.o only) and disables runtime GPU/DPU handoff boot args for safe first boot.
+CONFIG_XNU_NATIVE_ADRENO=y

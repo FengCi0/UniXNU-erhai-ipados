@@ -1,0 +1,27 @@
+--- NativeHidInput.cpp
++++ NativeHidInput.cpp
+@@ -36,4 +36,5 @@
+ extern "C" void native_hid_input_observed(unsigned,int);
+ extern "C" void native_hid_live_checkpoint(IOService *);
++extern "C" bool erhai_touch_is_split(void);
+ extern "C" bool native_hid_input_requested(void);
+ extern "C" void native_touch_set_sink(void (*)(void *), void *) __attribute__((weak_import));
+@@ -997,5 +998,5 @@
+     static void tick(OSObject *owner,IOTimerEventSource *source) {
+         NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);if(!self)return;
+-        native_hid_live_checkpoint(self);
++        if(self->touchOnly || self->touchEnabled)native_hid_live_checkpoint(self);
+         if(self->touchRetry)self->touchSend();
+         if(self->touchOnly){source->setTimeoutMS(1000);return;}
+@@ -1222,5 +1223,10 @@
+ #endif
+         unsigned touch=0;
+-        touchEnabled=PE_parse_boot_argn("touch-hid",&touch,sizeof(touch)) && touch==1;
++        // One descriptor and one sink. In fallback mode the combined HID
++        // owns both, exactly as before. Do not relabel a keyboard as touch.
++        touchEnabled=!touchOnly && !erhai_touch_is_split() &&
++            PE_parse_boot_argn("touch-hid",&touch,sizeof(touch)) && touch==1;
++        if(touchOnly && (!setProperty("PrimaryUsagePage",0x0dULL,32) ||
++                         !setProperty("PrimaryUsage",4ULL,32)))return false;
+         // DigitizerCollectionDispatch: IOHIDEventDriver (setDigitizerProperties) reads it up the service plane and then sends each
+         // report's fingers as one digitizer collection with a child per finger. Without it a touch screen gets one event per finger,

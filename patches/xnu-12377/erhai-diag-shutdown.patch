@@ -1,0 +1,21 @@
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -183,4 +183,5 @@
+ extern uint32_t cl_sparse_push_error;
+
++extern void boot_log_diag_shutdown(void) __attribute__((weak_import));
+ int
+ reboot_kernel(int howto, char *message)
+@@ -198,4 +199,8 @@
+-		}
++		}
+-		return EBUSY;
++		return EBUSY;
++	}
++
++	if (!(howto & (RB_PANIC | RB_QUICK)) && &boot_log_diag_shutdown) {
++		boot_log_diag_shutdown();
+-	}
++	}
+
+# The final blank context line immediately precedes vm_swap_data_lock.

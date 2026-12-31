@@ -1,0 +1,99 @@
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -2764,6 +2764,45 @@
+ }
+-
+-
+-
++
++
++
++#if CONFIG_UNION_MOUNTS && (DEVELOPMENT || DEBUG)
++/*
++ * set_rootvnode installs one use reference in two places. When SystemOS
++ * covers the read-only OS root, move that pair before checkdirs_callback
++ * visits pid 0. A regular proc cwd or chroot owns its own reference.
++ * Match lookup's proc dirs -> root lock order. Never drop a vnode while
++ * holding those locks.
++ */
++static int __attribute__((noinline))
++erhai_rebase_root_cwd(vnode_t olddp, vnode_t newdp)
++{
++	mount_t lower = olddp->v_mount;
++	mount_t upper = newdp->v_mount;
++	if (olddp == newdp || lower == NULL || upper == NULL || lower == upper ||
++	    !(olddp->v_flag & VROOT) || upper->mnt_vnodecovered != olddp ||
++	    (lower->mnt_flag & (MNT_RDONLY | MNT_ROOTFS)) != (MNT_RDONLY | MNT_ROOTFS) ||
++	    (upper->mnt_flag & (MNT_RDONLY | MNT_UNION)) != (MNT_RDONLY | MNT_UNION)) {
++		return 0;
++	}
++	int error = vnode_ref(newdp);
++	if (error) {
++		return error;
++	}
++	vnode_t drop = newdp;
++	proc_dirs_lock_exclusive(kernproc);
++	lck_rw_lock_exclusive(&rootvnode_rw_lock);
++	proc_fdlock(kernproc);
++	if (rootvnode == olddp && kernproc->p_fd.fd_cdir == olddp) {
++		rootvnode = newdp;
++		kernproc->p_fd.fd_cdir = newdp;
++		drop = olddp;
++	}
++	proc_fdunlock(kernproc);
++	lck_rw_unlock_exclusive(&rootvnode_rw_lock);
++	proc_dirs_unlock_exclusive(kernproc);
++	vnode_rele(drop);
++	return 0;
++}
++#endif
+ /*
+  * Scan all active processes to see if any of them have a current
+@@ -2789,21 +2828,28 @@ checkdirs(vnode_t olddp, vfs_context_t ctx)
+ #endif
+-		return err;
+-	}
+-
+-	cdr.olddp = olddp;
+-	cdr.newdp = newdp;
+-	/* do not block for exec/fork trans as the vp in cwd & rootdir are not changing */
+-	proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, checkdirs_callback, (void *)&cdr, NULL, NULL);
+-
+-	if (rootvnode == olddp) {
+-		vnode_ref(newdp);
+-		lck_rw_lock_exclusive(&rootvnode_rw_lock);
+-		tvp = rootvnode;
+-		rootvnode = newdp;
+-		lck_rw_unlock_exclusive(&rootvnode_rw_lock);
+-		vnode_rele(tvp);
+-	}
+-
+-	vnode_put(newdp);
+-	return 0;
++		return err;
++	}
++
++#if CONFIG_UNION_MOUNTS && (DEVELOPMENT || DEBUG)
++	err = erhai_rebase_root_cwd(olddp, newdp);
++	if (err != 0) {
++		vnode_put(newdp);
++		return err;
++	}
++#endif
++	cdr.olddp = olddp;
++	cdr.newdp = newdp;
++	/* do not block for exec/fork trans as the vp in cwd & rootdir are not changing */
++	proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, checkdirs_callback, (void *)&cdr, NULL, NULL);
++
++	if (rootvnode == olddp) {
++		vnode_ref(newdp);
++		lck_rw_lock_exclusive(&rootvnode_rw_lock);
++		tvp = rootvnode;
++		rootvnode = newdp;
++		lck_rw_unlock_exclusive(&rootvnode_rw_lock);
++		vnode_rele(tvp);
++	}
++
++	vnode_put(newdp);
++	return 0;
+ }

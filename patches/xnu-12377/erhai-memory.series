@@ -1,0 +1,5 @@
+# Shared memory-only patches from the pinned XNU 12377 tree, same 4K page mode.
+os:../macos-27.3-26C5035r/patches/xnu-12377/window-memory-excluded-ranges.patch
+os:../macos-27.3-26C5035r/patches/xnu-12377/memwired-booter-size-accounting.patch
+os:../macos-27.3-26C5035r/patches/xnu-12377/window-outside-memory-adoption.patch
+erhai-late-ram.patch

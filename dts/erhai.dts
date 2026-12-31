@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// OnePlus Pad 2 Pro (erhai / OPD2413, SM8750) device tree for UniXNU iPadOS 27.0.1.
+// Hardware reservations and cluster topology from yzddmr6/onepluspad-2pro-macos
+// (boards/erhai/erhai.dts) and linux-sm8750 erhai-v0.12.2.
+/dts-v1/;
+/include/ "sm8750.dtsi"
+
+/ {
+	model = "OnePlus Pad 2 Pro";
+	compatible = "oneplus,erhai", "qcom,sm8750";
+
+	// Export WCN7860 Wi-Fi 7 & Bluetooth nodes before launchd evaluates wifid/bluetoothd.
+	wlan {
+		compatible = "qcom,wcn7860";
+		unixnu,adt-name = "wlan";
+		status = "okay";
+	};
+
+	bluetooth {
+		device_type = "bluetooth";
+		compatible = "qcom,wcn7860-bt";
+		unixnu,adt-name = "bluetooth";
+		transport-encoding = <1>;
+		transport-speed = <3200000>;
+		status = "okay";
+	};
+
+	// Low 2 GiB bootstrap DRAM window; DarwinBoot expands high DRAM dynamically
+	// from ABL's live FDT across 12 GiB and 16 GiB OPD2413 SKUs.
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x0 0x80000000 0x0 0x80000000>;
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		ramoops@afff00000 {
+			compatible = "ramoops";
+			reg = <0xa 0xfff00000 0x0 0x100000>;
+			no-map;
+		};
+
+		splash_region: framebuffer@fc800000 {
+			label = "cont_splash_region";
+			reg = <0x0 0xfc800000 0x0 0x2b00000>;
+			no-map;
+		};
+
+		gunyah-hyp@80000000 {
+			reg = <0x0 0x80000000 0x0 0x1200000>;
+			no-map;
+		};
+
+		/* Stock no-map regions absent from mainline DT; ABL reports them as RAM. */
+		lost-reg-mem@9b09c000 {
+			reg = <0x0 0x9b09c000 0x0 0x4000>;
+			no-map;
+		};
+
+		lost-reg-mem2@9eb80000 {
+			reg = <0x0 0x9eb80000 0x0 0x80000>;
+			no-map;
+		};
+	};
+};
+
+// SM8750 Oryon clusters: 6x 3.53 GHz cores as E-cluster, 2x 4.32 GHz Prime cores as P-cluster.
+&cpu0 { unixnu,cluster-type = "E"; };
+&cpu1 { unixnu,cluster-type = "E"; };
+&cpu2 { unixnu,cluster-type = "E"; };
+&cpu3 { unixnu,cluster-type = "E"; };
+&cpu4 { unixnu,cluster-type = "E"; };
+&cpu5 { unixnu,cluster-type = "E"; };
+&cpu6 { unixnu,cluster-type = "P"; };
+&cpu7 { unixnu,cluster-type = "P"; };
+
+// IOKit registers interrupt providers by AAPL,phandle. Keep the value in
+// sync with interrupt-parent even when dtc renumbers the FDT handles.
+&intc { AAPL,phandle = <&intc>; };
+
+&ufs_mem_hc { status = "okay"; };
+&ufs_mem_phy { status = "okay"; };
+&gpu { status = "okay"; };
+&gmu { status = "okay"; };
+&gpu_smmu { status = "okay"; };

@@ -1,0 +1,700 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# UniXNU Format-2 board manifest for OnePlus Pad 2 Pro (erhai / OPD2413, SM8750)
+# Target OS: Native iPadOS 27.0.1 (24A446, arm64e, 4 KiB CPU pages, iPad17,3 / J820AP)
+#
+# Hardware parameters synthesized from:
+#   - yzddmr6/onepluspad-2pro-macos (OPD2413 16+512 GPT, UEFI, panel/touch/pogo/wifi/audio/power)
+#   - deanu/onepluspad-2pro-macos + deanu/NativeMetal-A830 (Adreno 830 NativeMetal ABI v2 + a830-direct)
+#   - UniXNU/UniXNU + UniXNU-sheng + UniXNU-uke (iPadOS 27.0.1 24A446 arm64e 4K + VerifiedRoot + runtime)
+#   - linux0922/UniXNU-erhai (verified erhai kt_fixed_zones=240 & cont_splash_region measurements)
+schema_version = 2
+
+[board]
+name = "erhai"
+soc = "SM8750"
+description = "OnePlus Pad 2 Pro (OPD2413, SM8750 / Snapdragon 8 Elite)"
+kit = "erhai"
+soc_source = "sm8750"
+os_profile = "ipados-27.0.1-24A446"
+
+[arch]
+# SM8750 Oryon cores lack 16 KiB translation granule (TGran16) and Gunyah EL2 enforces 4 KiB pages.
+page_size = 4096
+
+# 512 GB OPD2413 UFS LUN 0 userdata partition geometry (4096-byte logical sectors).
+# Protects stock partitions 1..14 (ssd through super; super ends at LBA 3617585 on OPD2413).
+# Stock reference only. This port uses [installer.dual] for its dedicated target.
+# Never write a generic userdata image or use the generic flash suggestion.
+[userdata]
+first_lba = 3617586
+last_lba = 124196858
+lba_bytes = 4096
+windows = [
+  { name = "OS", component = "OS" },
+  { name = "SystemOS", component = "Cryptex1,SystemOS" },
+]
+
+[kernel]
+defconfig = "erhai_ipados27_defconfig"
+config_fragments = ["arch:configs/common.config", "soc:configs/sm8750.config", "os:configs/ipados.config"]
+patch_series = ["arch:patches/xnu/series", "soc:patches/xnu-12377/series", "os:patches/xnu/series", "device:patches/xnu-12377/series", "device:patches/xnu-12377/erhai-memory.series"]
+archives = [
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  "component:ArmCpu",
+  "build-libpthread-kernel.py",
+  "component:ShengUfs",
+  "component:RamBlock",
+  "component:AppleKeyStoreState",
+  "build-erhai-adreno830.py",
+  "build-erhai-display-27.py",
+  "build-fileset-release-reference.py --tree . --lto",
+]
+
+[kernel.embedded_components]
+# On SM8750, build-erhai-adreno830.py compiles Sm8750Gpu (Adreno 830 NativeMetal ABI v2)
+# in place of SM8550's Adreno740; build-erhai-display-27.py links HID + IOAudio2 against 24A446 fixtures.
+Adreno740 = "build-erhai-adreno830.py"
+ShengHidInput = "build-erhai-display-27.py"
+NativeIOA2Audio = "build-erhai-display-27.py"
+
+[kernel.prelink]
+# Qualified iPadOS 27.0.1 (24A446) closure + USB device/host + Audio + HID support.
+# Matches scripts/policies/ipados-27.0.1-24A446/prelink-regression.json.
+# AppleOnboardSerial and AppleSMC are optional host metaclass casts left out to avoid Skywalk/RTBuddy.
+roots = [
+  "com.apple.AppleFSCompression.AppleFSCompressionTypeZlib",
+  "com.apple.driver.AppleARMPlatform",
+  "com.apple.driver.AppleARMWatchdogTimer",
+  "com.apple.driver.AppleAudioClockLibs",
+  "com.apple.driver.AppleEffaceableStorage",
+  "com.apple.driver.AppleIISController",
+  "com.apple.driver.AppleM2ScalerCSCDriver",
+  "com.apple.driver.AppleMobileFileIntegrity",
+  "com.apple.driver.ApplePMGR",
+  "com.apple.driver.IODARTFamily",
+  "com.apple.filesystems.apfs",
+  "com.apple.iokit.CoreAnalyticsFamily",
+  "com.apple.iokit.IOAVFamily",
+  "com.apple.iokit.IOAudio2Family",
+  "com.apple.iokit.IOCECFamily",
+  "com.apple.iokit.IOCryptoAcceleratorFamily",
+  "com.apple.iokit.IOGPUFamily",
+  "com.apple.iokit.IOHDCPFamily",
+  "com.apple.iokit.IOMobileGraphicsFamily",
+  "com.apple.iokit.IOReportFamily",
+  "com.apple.iokit.IOSlowAdaptiveClockingFamily",
+  "com.apple.iokit.IOStorageFamily",
+  "com.apple.iokit.IOSurface",
+  "com.apple.kec.Libm",
+  "com.apple.kec.corecrypto",
+  "com.apple.kext.AppleMatch",
+  "com.apple.kext.CoreTrust",
+  "com.apple.security.AppleImage4",
+  "com.apple.security.sandbox",
+  "com.apple.iokit.IOHIDFamily",
+  "com.apple.iokit.IOHIDEventDriver",
+  "com.apple.iokit.IOUSBDeviceFamily",
+  "com.apple.driver.AppleUSBXDCI",
+  "com.apple.driver.AppleUSBDeviceMux",
+  "com.apple.iokit.IOUSBHostFamily",
+  "com.apple.driver.usb.AppleUSBXHCI",
+  "com.apple.driver.usb.AppleUSBHub",
+  "com.apple.driver.usb.AppleUSBHostCompositeDevice",
+  "com.apple.driver.usb.IOUSBHostHIDDevice",
+  "com.apple.iokit.IOUSBMassStorageDriver",
+  "com.apple.iokit.IOSCSIArchitectureModelFamily",
+  "com.apple.iokit.IOSCSIBlockCommandsDevice",
+  "!com.apple.driver.AppleOnboardSerial",
+  "!com.apple.driver.AppleSMC",
+]
+
+[firmware]
+config = "erhai"
+dsc = "Platforms/OnePlus/erhaiPkg/erhai.dsc"
+fd = "Build/erhaiPkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
+preflight = ["scripts/prepare-erhai-uefi.py", "scripts/check-erhai.py"]
+submodules = ["Common/Mu", "Common/Mu_OEM_Sample", "Silicium-ACPI", "Silicon/Silicium/OpensslPkg/Library/OpensslLib/openssl"]
+patches = ["Resources/MuPatches/Gic-Spurious.patch"]
+packages = [
+  "{uefi}",
+  "{uefi}/Platforms/OnePlus",
+  "{tree}/package",
+  "{tree}/drivers/DarwinBoot",
+  "{edk2}",
+  "{uefi}/Common/Mu",
+  "{uefi}/Common/Mu_OEM_Sample",
+  "{uefi}/Silicon/Qualcomm",
+  "{uefi}/Silicon/Silicium",
+  "{uefi}/Silicium-ACPI",
+  "{uefi}/Silicium-ACPI/Platforms/OnePlus",
+  "{uefi}/Silicium-ACPI/Silicon/Qualcomm",
+]
+
+[firmware.defines]
+ENABLE_SECUREBOOT = "1"
+DEVICE_MODEL = "erhai"
+MEMORY_PROTECTION = "TRUE"
+SHIP_MODE = "FALSE"
+BUILDID_STRING = "erhai-ipados27"
+
+[payload]
+volume = "ERHAIESP"
+size_mib = 176
+root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
+loader = "firmware"
+title = "OnePlus Pad 2 Pro - iPadOS 27.0.1 (4K)"
+dram_size = "0x80000000"
+skip_setup_tool = "scripts/seed-data-skip-setup.py"
+panic_screen = true
+# J820AP 24A446 only. Match the four instruction window in QuartzCore's
+# framebuffer_pixel_format. Only the virtual-display shortcut changes.
+# Keep IsVirtualDevice, HDR decisions and all other readers intact.
+text_fixups = [
+  "dyld_shared_cache_arm64e.01,4061920,c85d31d00865773908060037900240f9,c85d31d0086577391f2003d5900240f9",
+]
+# Kept strictly under the 1000-byte DarwinBoot command-line ceiling.
+# kt_fixed_zones=240 is measured on SM8750 (prevents kalloc.c:1779 assert at 120).
+# Additional always-on iPadOS 27 defaults (owner-staged-apps=1, owner-dataprotect=1,
+# uefi-watchdog=1, validation_disables=0x11040) reside in package/BootWatchdogPolicy.c.
+kernel_args = [
+  "serial=3",
+  "debug=0x14e",
+  "kt_fixed_zones=240",
+  "-no_slto_panic",
+  "use_contiguous_hint=0",
+  "native-source-storage=1",
+  "native-ufs-root=1",
+  "offline-mobile-graphics-load=1",
+  "offline-mobile-graphics-client=1",
+  "offline-legacy-register=1",
+  "offline-legacy-gop=1",
+  "offline-legacy-unit-scale=2",
+  "offline-legacy-pm=1",
+  "offline-legacy-validate=1",
+  "offline-legacy-transfer=1",
+  "offline-legacy-cpu-present=1",
+  "offline-legacy-phase=4",
+  "offline-key-events=1",
+  "aks=1",
+  "aks-sls=3",
+  "offline-hid-input=1",
+  "offline-hid-home=1",
+  "touch=4",
+  "touch-hid=1",
+  "touch-split=1",
+  "buttons=1",
+  "keyboard=1",
+  "log=1",
+  # Keep compact diagnostics. Full archive scanning stays on the 3C-10 image.
+  # The 24A446 staged union still requires the LS bootstrap.
+  "build-tag=erhai-3d01",
+  "erhai-ifnamer=1",
+  "erhai-perf=1",
+  # Conditional DPU12 only. The unrelated legacy DPU9 backend stays off.
+  "sm8750-dpu=2",
+  "sm8750-dpu-ahb-vote=2",
+  "sm8750-dpu-flip=4",
+  "sm8750-dpu-watch=1",
+  "cpus=8",
+  "smp=1",
+  "armcpu-spi-ipi=1",
+  "armcpu-self-ipi=1",
+  "data-persist=2",
+  "adsp=2",
+  "audio=12",
+  "wifi=8",
+  "bluetooth=1",
+  "backlight=1",
+  "cpufreq=4",
+  "sm8750-gpu=5",
+  "sm8750-gpu-mem=paged",
+  "sm8750-gpu-wire-workers=3",
+  "gpu-metal=1",
+  "a830-direct=1",
+  "fb-gpu=1",
+  "fb-bgra=1",
+  "dpu-scanout=0",
+  "no-lc=1",
+  "vsync=120",
+  "vsync-fixed=1",
+  "gpu-dcvs=1",
+  "disable-watchdogd=1",
+  "lite=1",
+  "gpu-addon=1",
+  "usb=1",
+  "appsync=1",
+]
+
+[payload.runtime]
+tool = "device:scripts/build-erhai-runtime.py"
+target = "ios27"
+build = "24A446"
+gpu_backend = "native"
+# Split layout only. One GiB log reserve and a guarded bitmap before 214 GiB of APFS.
+data_gib = 214
+skip_setup = true
+trust_components = ["StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"]
+wallpapers = ["ipados27", "ipados27-floating"]
+# Note: WCN7860 Wi-Fi/BT runtime staging is added after Stage 1/2 base bring-up
+# (sheng's build-wifi-userspace.py targets SM8550 WCN7850 and must not be invoked on erhai).
+appsync = true
+apple_auth_compat = true
+
+# Set the SDR policy at process launch, before QuartzCore initializes its
+# cached options. Avoid changing any application or global preferences.
+[payload.runtime.launchd_job_environment."com.apple.backboardd"]
+CA_DISPLAY_EDR_HEADROOM = "1"
+CA_FRAMEBUFFER_EDR_HEADROOM = "1"
+CA_ALLOW_EDR_MIRRORING = "0"
+CA_FORCE_FP16_FRAMEBUFFER = "0"
+CA_FORCE_CIF10_FRAMEBUFFER = "0"
+CA_DISABLE_FRAMEBUFFER_COMPRESSION = "1"
+# The separate RenderBox CGImage import path has no Apple compression decoder.
+RB_DISABLE_CG_COMPRESSED_SURFACES = "1"
+
+[payload.runtime.launchd_job_environment."com.apple.SpringBoard"]
+RB_DISABLE_CG_COMPRESSED_SURFACES = "1"
+
+[payload.runtime.launchd_job_environment."com.apple.chronod"]
+RB_DISABLE_CG_COMPRESSED_SURFACES = "1"
+
+[payload.runtime.launchd_job_environment."com.apple.iconservices.iconservicesagent"]
+# The software-only trial did not restore the missing Settings rows.
+# Restore the v7 agent's accelerated IconRendering and its private AIR cache.
+FORCE_SOFTWARE_RENDERER = "0"
+CI_ENABLE_METAL_GPU = "0"
+# Apply to this job before Core Image reads its process environment.
+CI_ENABLE_MPS = "0"
+RB_DISABLE_CG_COMPRESSED_SURFACES = "1"
+
+# No installation menu here. Empty, UUID-bound overlay is prepared offline.
+
+[payload.adt]
+# iPad17,3 (J820AP) chip-id 0x8142 from ipados-27.0.1-24A446 profile.
+chip_id = "8142"
+# 6 GiB high-memory bootstrap window for 12/16 GiB OPD2413; DarwinBoot lists excluded/outside ranges.
+owned_memory_size = "0x180000000"
+owned_memory_excluded_ranges = 64
+owned_memory_outside_ranges = 64
+loader_inputs = true
+packed_data_ramdisk = true
+persistent_data = true
+unique_chip_id = "required"
+
+[bootimg]
+dtb = "build/erhai/erhai.dtb"
+dtb_node = [
+  { path = "/reserved-memory/splash_region", props = [
+    { name = "label", type = "s", value = "cont_splash_region" },
+    { name = "reg", type = "x", value = ["0x0", "0xfc800000", "0x0", "0x2b00000"] },
+  ] },
+]
+
+[bootimg.image]
+# OnePlus ABL overwrites external ramdisk buffers during `fastboot boot`, so embed
+# the UEFI-chunk-compressed FAT payload directly inside the kernel image (header v4).
+header_version = 4
+embed_ramdisk_in_kernel = true
+ramdisk_compression = "uefi-chunks"
+ramdisk_max_bytes = 199229440
+
+[device_tree]
+source = "device:dts/erhai.dts"
+include_dirs = ["soc:dts"]
+
+[components]
+include = [
+  "ArmDTPlatform",
+  "ArmCpu",
+  "XnuPrelink",
+  "DarwinBoot",
+  "ShengUfs",
+  "VerifiedRoot",
+  "RamBlock",
+  "GopFramebuffer",
+  "AppleKeyStoreState",
+  "NativeMetal",
+  "NativeIOA2Audio",
+  "QcomIris",
+  "QcaBluetooth",
+  "Ath12kWifi",
+  "QcomDwc3",
+  "QcomGeniSpi",
+  "ShengHidInput",
+  "ShengNovatekTouch",
+]
+
+[adt.product.string]
+model = "J820AP"
+product-name = "OnePlus Pad 2 Pro"
+product-soc-name = "Snapdragon 8 Elite"
+artwork-display-gamut = "sRGB"
+
+[adt.product.u32]
+thin-bezel = 1
+supports-apple-pencil = 1
+udid-version = 2
+
+[adt.product.bytes]
+ui-pinned-app = ""
+ui-floating-live-app = ""
+ui-overlay-app = ""
+ui-pip = ""
+side-button-location = "0006030000080400d9140000b82e0000e8030000"
+
+[adt.product.audio.u32]
+acoustic-id = 2029
+wireless-splitter = 1
+
+[adt.defaults.u32]
+sleep-disabled = 1
+# Virtual platform flag avoids AMFI waiting on ApplePMGRNub when Apple SEP/PMGR are absent.
+vmm-present = 1
+"kern.maxvnodes" = 32768
+
+[adt.chosen.u32]
+kernel-ctrr-to-be-enabled = 0
+# 3392x2400 on 13.2-inch diagonal (274mm x 193mm) -> 315 ppi physical density.
+display-dot-pitch = 315
+
+[adt.buttons.string]
+compatible = "buttons"
+device_type = "buttons"
+
+[adt.buttons.strings]
+button-names = ["hold", "voldown", "volup", "halleffect"]
+
+[adt.buttons.u32]
+home-button-type = 2
+
+[adt.buttons.bytes]
+function-button_halleffect = ""
+
+[package]
+unixnu = "../UniXNU"
+
+[package.defconfig]
+"ipados-27.0.1-24A446" = "erhai_ipados27_defconfig"
+
+# ---------------------------------------------------------------------------
+# OnePlus Pad 2 Pro (erhai / OPD2413) verified hardware inventory
+# Preserved verbatim from yzddmr6/onepluspad-2pro-macos & deanu/NativeMetal-A830
+# ---------------------------------------------------------------------------
+
+[gpu]
+model = "Adreno830"
+chip_id = "0x44050001"
+compatible = "qcom,adreno-44050001"
+family = "ADRENO_8XX_GEN1"
+soc_id = 618
+gpu_base = "0x3d00000"
+gpu_size = "0x40000"
+rscc_base = "0x3d50000"
+rscc_size = "0x10000"
+cx_dbgc_base = "0x3d61000"
+cx_dbgc_size = "0x3000"
+cx_misc_base = "0x3d9e000"
+cx_misc_size = "0x2000"
+gmu_base = "0x3d37000"
+gmu_size = "0x68000"
+gmu_ao_base = "0x3d40000"
+gmu_ao_size = "0x10000"
+gpucc_base = "0x3d90000"
+gpucc_size = "0x9800"
+smmu_base = "0x3da0000"
+smmu_size = "0x40000"
+zap_base = "0x9b09a000"
+zap_size = "0x2000"
+gmem_base = "0x4000000"
+gmem_bytes = "0xc00000"
+memory = "paged"
+mapped_cap_mib = 0
+render_reserve_mib = 1536
+idle_mode = 2
+idle_ddr_level = 8
+native_metal_open_type = 0x4147
+native_metal_transport = "a830-direct"
+firmware_gmu = "Adreno830/gen80000_gmu.bin"
+firmware_sqe = "Adreno830/gen80000_sqe.fw"
+firmware_aqe = "Adreno830/gen80000_aqe.fw"
+firmware_zap = "Adreno830/gen80000_zap.mbn"
+
+[display.panel]
+model = "CSOT XN242"
+size_mm = [274, 193]
+active = [3392, 2400]
+dsc = { version = [1, 2], bpc = 8, bpp = 8, slice = [848, 20], slices_per_link = 2, block_prediction = true }
+vddio = "ldob12"
+vsp_gpio = 111
+vsn_gpio = 14
+reset_gpio = 98
+
+[[display.panel.modes]]
+hz = 120
+horizontal_per_link = [50, 32, 64]
+vertical = [26, 2, 230]
+
+[[display.panel.modes]]
+hz = 90
+horizontal_per_link = [210, 80, 160]
+vertical = [26, 2, 52]
+
+[display.backlight]
+controller = "ktz8868"
+tlmm = 0x0f100000
+i2c_pins = [[64, 65], [12, 13]]
+address = 0x11
+led_sources = [0, 1, 2, 4, 5]
+default_level = 913
+
+[touch]
+controller = "novatek,nt36536"
+spi_bus = 4
+spi_pins = [48, 49, 50, 51]
+irq_gpio = 162
+reset_gpio = 98
+vddio = "ldob12"
+x_max = 3392
+y_max = 2400
+firmware = "novatek/nt36536-xn242.bin"
+
+[stylus.charger]
+controller = "cps8601"
+tlmm = 0x0f100000
+address = 0x41
+i2c_pins = [70, 71]
+irq_gpio = 172
+sleep_gpio = 106
+scan_gpio = 56
+sw_en_gpio = 105
+off_state_gpio = 107
+
+[keyboard]
+touchpad_x_max = 2764
+touchpad_y_max = 1630
+touchpad_counts_per_mm = 23
+uart = 0x00880000
+wrapper = 0x008c0000
+uart_spi = 373
+tx_pin = 2
+rx_pin = 3
+direction_pin = 83
+supply_pin = 85
+detect_pin = 96
+baud = 921600
+wrapper_sid = 0x423
+
+[wifi]
+chip = "WCN7860"
+wlan_en = 16
+sw_ctrl = 18
+perst = 102
+clkreq = 103
+wake = 104
+bt_en = [5, 3]
+
+[[wifi.rails]]
+supply = "vddio"
+regulator = "vreg_l3f_1p8"
+resource = "ldof3"
+initial_mode = "hpm"
+min_mv = 1800
+max_mv = 1800
+
+[[wifi.rails]]
+supply = "vddio1p2"
+regulator = "vreg_l2f_1p2"
+resource = "ldof2"
+initial_mode = "hpm"
+min_mv = 1200
+max_mv = 1200
+
+[[wifi.rails]]
+supply = "vddaon"
+regulator = "vreg_s4d_0p85"
+resource = "smpd4"
+initial_mode = "hpm"
+min_mv = 876
+max_mv = 1036
+
+[[wifi.rails]]
+supply = "vdddig"
+regulator = "vreg_s5f_0p85"
+resource = "smpf5"
+initial_mode = "hpm"
+min_mv = 876
+max_mv = 1000
+
+[[wifi.rails]]
+supply = "vddrfa1p2"
+regulator = "vreg_s7i_1p2"
+resource = "smpi7"
+initial_mode = "hpm"
+min_mv = 1312
+max_mv = 1340
+
+[[wifi.rails]]
+supply = "vddrfa1p8"
+regulator = "vreg_s3g_1p8"
+resource = "smpg3"
+initial_mode = "lpm"
+min_mv = 1864
+max_mv = 2000
+
+[[wifi.rails]]
+supply = "vdda-phy"
+regulator = "vreg_l1f_0p88"
+resource = "ldof1"
+initial_mode = "hpm"
+min_mv = 880
+max_mv = 920
+
+[[wifi.rails]]
+supply = "vdda-pll"
+regulator = "vreg_l3g_1p2"
+resource = "ldog3"
+initial_mode = "hpm"
+min_mv = 1200
+max_mv = 1256
+
+# Official C.34 modem and ODM firmware; acquisition is pinned separately.
+
+[[wifi.firmware]]
+name = "amss20.bin"
+size = 6840384
+sha256 = "f89a5348a4076d4db062eb335ac97b5fb028397bd3d21c96a837fb138503d84e"
+sbl_sha256 = "a195d51da0d80cc3727c0c22d84ba5286eff6e0c4f6540ed331fe733ea1bdb22"
+
+[[wifi.firmware]]
+name = "phy_ucode20.elf"
+size = 290816
+sha256 = "fbe4ea920c38454b12d612f7c16e68a572a714aeca60d65c994abe1b516b24ba"
+
+[[wifi.firmware]]
+name = "aux_ucode20.elf"
+size = 61440
+sha256 = "5360d1b26c3b2458f3df30a0c690a17bc0f4b6952f36b805810061ff9be7995b"
+
+[[wifi.firmware]]
+name = "bdwlan.elf"
+size = 125264
+sha256 = "5cbfe14329b1db894cb621fb3d65b161014f5d51594b44690b9466fe406ef953"
+
+[[wifi.firmware]]
+name = "regdb.bin"
+size = 24278
+sha256 = "3e6136068496e6ea03bb1fec4cf84c418fd72687104aeda2f5930d5407e815be"
+
+[[wifi.firmware]]
+name = "qdss_trace_config_v2.cfg"
+size = 6241
+sha256 = "17a855ff76656f3f8ea2571e2523a52a20d0ce036f42bd5728dcae49425ad889"
+
+[adsp]
+image_base = 0x9ee00000
+image_size = 0x05080000
+dtb_base = 0x9ed80000
+dtb_size = 0x80000
+smem = 0x81d00000
+smem_size = 0x200000
+mutex = 0x01f43000
+ipcc = 0x00406000
+aoss = 0x0c300000
+rsc_drv = 0x16520000
+rsc_tcs_offset = 0xd00
+cmd_db = 0x81c60000
+cmd_db_size = 0x20000
+soccp_base = 0x9ec00000
+soccp_size = 0x180000
+
+[audio]
+tlmm = 0x0f100000
+smmu = 0x15000000
+smmu_size = 0x100000
+amp_model = "aw88261"
+pcm_stream_groups = [[0x1001, 0x80], [0x1041, 0x20]]
+i2c_pins = [[72, 73], [80, 81]]
+amp_channels = [[3, 1, 5], [0, 2, 6]]
+tdm_pins = [121, 122, 123, 124]
+tdm_slots = 8
+slot_width = 32
+sample_rate = 48000
+# AudioReach MFC Q14 mixing table from the board speaker topology.
+speaker_mix = [
+    0x00000001, 0x00040008, 0x00020001, 0x00030006,
+    0x00050004, 0x00090008, 0x00020001, 0x00050004,
+    0x00004000, 0x00000000, 0x00000000, 0x40000000,
+    0x00000000, 0x00004000, 0x40000000, 0x00000000,
+    0x00000000, 0x00000000, 0x20000000, 0x20000000,
+    0x00002000, 0x00002000, 0x00000000, 0x00000000,
+]
+
+[input]
+pon_ppid = 0x013
+pon_power_bit = 0x80
+pon_vol_up_bit = 0x40
+gpio_ppid = 0x18d
+gpio_vol_down_bit = 0x01
+hall_gpio = 97
+hall_active_low = true
+
+[thermal]
+# OPD2413 PM8550B and battery thermistors, as wired on XN242.
+connectors = [
+  { name = "usb-connector", label = "usb_con_therm_adc", reg = 0x747, gen = 4, settle_us = 200, decimation = 340 },
+  { name = "battery-connector", label = "batt_con_therm_adc", reg = 0x74c, gen = 4, settle_us = 200, decimation = 340 },
+]
+
+[power]
+battery_layout = "oplus"
+fixed_pd_mv = 9000
+fixed_pd_max_input_ua = 3000000
+otg_boost_ma = 1250
+glink_channel = "PMIC_RTR_ADSP_APPS"
+charge_pump = "sc8547a"
+charge_pump_addr = 0x6f
+charge_pump_irq_gpio = 163
+
+[video]
+carveout_base = 0x9c300000
+carveout_size = 0x800000
+firmware_path = "Sm8750Video/vpu35_4v.mbn"
+
+[installer]
+disk = "/dev/sda"
+sector_bytes = 4096
+disk_sectors = 124196864
+last_usable_lba = 124196858
+alignment_bytes = 8388608
+
+[installer.dual]
+partition_number = 16
+partition_name = "ipados_userdata"
+android_first_lba = 3617586
+android_last_lba = 63907839
+first_lba = 63907840
+last_lba = 124196858
+gpt_entries = 32
+image_blocks = 3846144
+reserve_mib = 1024
+store_first_lba = 67834186
+
+[[variants]]
+name = "opd2413"
+product = "OnePlus Pad 2 Pro"
+project_ids = ["24926", "24976"]
+super_last_lba = 3617585
+
+[[variants]]
+name = "opd2409"
+product = "OPPO Pad 4 Pro"
+project_ids = ["24924"]
+super_last_lba = 3643623
+
+[[variants]]
+name = "opd2415"
+product = "OnePlus Pad 3"
+project_ids = ["24976", "24926"]
+super_last_lba = 3228633

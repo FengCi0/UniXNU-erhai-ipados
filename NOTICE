@@ -1,0 +1,76 @@
+# Third-Party Notices and Upstream Provenance
+
+`UniXNU-erhai-ipados` is an integration and device-porting repository for running
+native iPadOS 27.0.1 (`24A446`, `arm64e`, 4 KiB pages) on the OnePlus Pad 2 Pro
+(`erhai` / `OPD2413`, Qualcomm SM8750 / Snapdragon 8 Elite, Adreno 830).
+
+It contains **no Apple proprietary binaries, IPSWs, DMGs, kernelcaches, or
+non-redistributable OnePlus/Qualcomm firmware blobs**. Each file retains its
+original SPDX license identifier and provenance header.
+
+## Upstream projects
+
+1. **UniXNU Framework & iPadOS 27.0.1 Profile**
+   - Upstream: https://github.com/UniXNU/UniXNU
+   - Baseline commit: `6a8a3639b16b2bae452034e3701b03d8d9a4b111`
+   - License: BSD-2-Clause-Patent / MIT (per-file SPDX)
+   - Used for: Format-2 build driver (`unixnu`), `ipados-27.0.1-24A446` OS profile,
+     `arm64e` 4 KiB page + Aff2 MPIDR XNU patch series, `XnuPrelink`,
+     `VerifiedRoot`, `RamBlock`, `build-sheng-source-storage.py`,
+     `build-boot-runtime.py`, `build-native-metal-plugin.py`.
+
+2. **OnePlus Pad 2 Pro (`erhai`) Hardware & SM8750 Drivers**
+   - Upstream: https://github.com/yzddmr6/onepluspad-2pro-macos
+   - Baseline commit: `f28ed30f854dd3304d0c65c71bffe3bf76ce8f70`
+   - License: BSD-2-Clause-Patent / BSD-3-Clause / MIT (per-file SPDX & `.license` sidecars)
+   - Used for: `firmware/erhai/uefi-erhai.patch`, `sm8750.dtsi`, `erhai.dts`
+     reserved memory & cluster topology, SM8750 UFS GCC/SMMU register facts,
+     OPD2413 512 GB GPT protected partition table & variant geometry,
+     `drivers/common/*`, `drivers/soc/{display,audio,audio-input,power,wifi,bluetooth,usb,thermal,sensors,video,torch}`,
+     `drivers/board/erhai/{touch,backlight,input,keyboard,pen-charger}`, and
+     OPD2413 C.34 firmware SHA-256 inventory.
+
+3. **Adreno 830 NativeMetal Direct Metal Kernel ABI v2 & Userspace Plugin**
+   - Kernel driver upstream: https://github.com/deanu/onepluspad-2pro-macos (`pr/a830-native-metal-port` @ `539bd81b`)
+   - Userspace plugin upstream: https://github.com/deanu/NativeMetal-A830 (`9cf9cce8440de82f64b6d6289ba55982a0607620`)
+   - License: BSD-2-Clause-Patent / MIT (retaining Mesa & upstream notices)
+   - Used for: `soc/sm8750-common/kits/Sm8750Platform/gpu/Sm8750Gpu` (Adreno 830
+     kernel driver, preemption, ABI v2 `'STAT'` status page, `a830_wire_test.py`)
+     and pinned `NativeMetal` feed (`a830-direct` transport).
+
+4. **iPadOS 27.0.1 (`24A446`) Verified Root Policies, ABI Fixtures & Runtime Integration**
+   - Upstream: https://github.com/UniXNU/UniXNU-sheng (`7ef60815836d540da312697b89712956094d2a77`)
+   - Upstream: https://github.com/Allenwdk/UniXNU-uke (`84197ad85a0c9a952d012ae9fafd451cd2c437e1`)
+   - Upstream: https://github.com/UniXNU/ShengUfs (`d9cdb02c`)
+   - License: BSD-2-Clause-Patent / MIT
+   - Used for: Verified 544-byte `scripts/policies/ipados-27.0.1-24A446/{OS,SystemOS}/`
+     signed headers, 24A446 arm64e ABI fixtures (`legacy-display-24A446.json`,
+     `hid-device-24A446.json`, `usb-xdci-24A446.json`, `usb-xhci-24A446.json`),
+     `ShengUfs` VerifiedRoot/OS+SystemOS storage stack (adapted to SM8750 clocks
+     and 1 MiB SMMU window), source-storage package sources, and iPadOS 27 XNU
+     patches (`source-storage-runtime`, `ipados27-bringup`, `appsync`, `wifi`/`bt`).
+
+5. **OnePlus Pad 2 Pro Early iPadOS Bring-Up Reference**
+   - Upstream: https://github.com/linux0922/UniXNU-erhai (`c049f67cc5033d5b078468cc0e7bfaa06feeb0c7`)
+   - License: MIT / BSD-2-Clause-Patent
+   - Used for: Verified OPD2413 `kt_fixed_zones=240`, `cont_splash_region`
+     (`0xfc800000` + `0x2b00000`), FD base/size (`0xA7000000`/`0x2A8000`), and
+     hardware measurement cross-checks.
+
+6. **Apple Open Source & User-Supplied Restore Images**
+   - Apple OSS dependencies (`xnu-12377.121.6`, `IOStorageFamily-337.100.1`,
+     `IOHIDFamily`, `libpthread`, `libdispatch`, `libplatform`, `AvailabilityVersions`)
+     are fetched by UniXNU under the Apple Public Source License (APSL 2.0) at
+     build time and are not redistributed in this repository.
+   - iPadOS 27.0.1 (`24A446`) IPSW assets are downloaded directly from Apple's
+     servers or supplied locally by the device owner at build time.
+
+7. **SM8750 component provenance**
+   - Upstream: https://github.com/lenzhang/UniXNU-xiaomipad8pro
+     (2438556c77c90c22c7b76e57eb8b40c44b35f1af and
+     3365412ecd7bfe63fd7a7c83e309a25c8bec6119)
+   - UniXNU-piano / Leo Zhang, copyright (c) 2026, BSD-2-Clause-Patent.
+     Includes SM8750 board support, power and video adaptations.
+   - Display and graphics references: https://github.com/Droid-VM/macOS-DroidVM
+   - Further component origins and terms appear in the source headers,
+     component licenses and accompanying SPDX files.

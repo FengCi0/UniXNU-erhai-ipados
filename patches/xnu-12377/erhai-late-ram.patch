@@ -1,0 +1,436 @@
+--- /dev/null
++++ b/osfmk/arm/erhai_late.h
+@@ -0,0 +1,89 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent
++ * OPD2413 only, after a 4 KiB Erhai loader has retained the ordinary 8 GiB
++ * bootstrap aperture. These are bounds, never a grant. Only the intersection
++ * with the final loader map enters the page-by-page adoption path.
++ */
++#ifndef ERHAI_LATE_H
++#define ERHAI_LATE_H
++#include <stdint.h>
++#define ER_LBASE 0x80000000ULL
++#define ER_LEND  0x100000000ULL
++#define ER_HBASE 0x880000000ULL
++#define ER_MAIN  0x8c1004000ULL
++#define ER_LIMIT 0xac1004000ULL
++#define ER_END   0xc00000000ULL
++#define ER_LO_BYTES (ER_LEND - ER_LBASE)
++#define ER_MID_BYTES (ER_MAIN - ER_HBASE)
++#define ER_EXT_BYTES (ER_LO_BYTES + ER_MID_BYTES + ER_END - ER_LIMIT)
++#define ER_OUT_NONE 0xffffffffU
++#define ER_PP_LIMIT ((unsigned int)(ER_END >> 12))
++
++static inline int
++erhai_ext_mode(uint64_t first, uint64_t last)
++{
++    return first == ER_LBASE && last == ER_END;
++}
++
++static inline uint64_t
++erhai_ext_bytes(uint64_t first, uint64_t last)
++{
++    return erhai_ext_mode(first,last) ? ER_EXT_BYTES : last - first;
++}
++
++/* Keep one dense index space for metadata, without creating an alias for the
++ * gap between banks. Only mapped pages have their valid bit published. */
++static inline uint32_t
++erhai_ext_page(uint64_t first, uint64_t last, uint64_t pa)
++{
++    if (pa < first || pa >= last) return ER_OUT_NONE;
++    if (!erhai_ext_mode(first,last) || pa < ER_LEND) return (uint32_t)((pa-first) >> 12);
++    if (pa < ER_HBASE) return ER_OUT_NONE;
++    if (pa < ER_MAIN) return (uint32_t)((ER_LO_BYTES + pa - ER_HBASE) >> 12);
++    if (pa < ER_LIMIT) return ER_OUT_NONE;
++    return (uint32_t)((ER_LO_BYTES + ER_MID_BYTES + pa - ER_LIMIT) >> 12);
++}
++
++static inline uint64_t
++erhai_ext_pa(uint64_t first, uint64_t last, uint32_t page)
++{
++    const uint64_t pos = (uint64_t)page << 12;
++    if (pos >= erhai_ext_bytes(first,last)) return ~(uint64_t)0;
++    if (!erhai_ext_mode(first,last) || pos < ER_LO_BYTES) return first + pos;
++    if (pos < ER_LO_BYTES + ER_MID_BYTES) return ER_HBASE + pos - ER_LO_BYTES;
++    return ER_LIMIT + pos - ER_LO_BYTES - ER_MID_BYTES;
++}
++
++typedef struct { uint64_t lo, hi; } erhai_bank;
++
++/* Static ceilings for the three matched ROM maps. Deny security and DSP
++ * reservations, scheduled firmware/service heaps, display and ramoops. */
++static inline const erhai_bank *erhai_ext_allowed(unsigned *count)
++{
++    static const erhai_bank limits[] = {
++        {0x81960000ULL,0x81a00000ULL}, {0x81a40000ULL,0x81c00000ULL},
++        {0x81cf4000ULL,0x81d00000ULL}, {0x82460000ULL,0x824a0000ULL},
++        {0x84800000ULL,0x84a00000ULL}, {0x89d80000ULL,0x8ba00000ULL},
++        {0xa3e80000ULL,0xa7000000ULL}, {0xa8000000ULL,0xb8000000ULL},
++        {0xb81c0000ULL,0xbd930000ULL}, {0xbe360000ULL,0xd4e23000ULL},
++        {0xd5100000ULL,0xd8000000ULL}, {0xe3720000ULL,0xf3800000ULL},
++        {0xff300000ULL,0xff800000ULL},
++        {ER_HBASE,0x8af6fd000ULL}, {0x8b0000000ULL,0x8b5500000ULL},
++        {0x8c0000000ULL,ER_MAIN}, {ER_LIMIT,0xafff00000ULL},
++        {0xb00000000ULL,ER_END}
++    };
++    *count = (unsigned)(sizeof(limits)/sizeof(limits[0]));
++    return limits;
++}
++
++static inline int
++erhai_ext_permitted(uint64_t pa)
++{
++    unsigned count;
++    const erhai_bank *limits=erhai_ext_allowed(&count);
++    if (pa & 4095) return 0;
++    for (unsigned i=0;i<count && limits[i].lo<=pa;++i)
++        if (pa<limits[i].hi) return 1;
++    return 0;
++}
++
++#endif
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -379,20 +379,23 @@
+ SECURITY_READ_ONLY_LATE(static uint64_t)                  arm_vm_excluded_size;
+
+ /*
+- * Memory outside the managed span: DRAM below gPhysBase that is too far from the span for the linear page array (a
++ * Memory outside the managed span: separate runs below and above the bootstrap aperture (a
+  * second bank tens of gigabytes away). The loader lists its free runs in /chosen/darwinboot-memory-outside as
+  * (base, size) pairs of 64-bit values; /chosen/darwinboot-memory-outside-kept lists what the firmware keeps
+  * inside those runs although its memory map calls it free. The pages of the remaining runs become ordinary VM
+  * pages once the VM is up (ml_adopt_outside_memory), the way pages below the page array do when ml_static_mfree
+  * returns them: a vm_page from the zone, found by page number through the radix tree. Until then the kernel does
+  * not touch them. The span [arm_vm_outside_base, arm_vm_outside_end) covers the runs, aligned to the twig size;
+- * it has one entry in the physical aperture's table, mapped page by page as pages are adopted, and one entry per
++ * it has three entries in the physical aperture table, populated page by page, and one entry per
+  * page at the end of the pmap's per-page tables. Its addresses [arm_vm_outside_va, arm_vm_outside_va_end) lie below
+  * the kernel's static region, in the part of the kernel's address space the kernel map reserves and never hands out
+  * (VM_MIN_KERNEL_AND_KEXT_ADDRESS up to the first dynamic address): behind the managed span's aperture they came out
+  * of the addresses the kernel map's ranges share, 2 GiB of about 3 GiB on a board with 6 GiB, and allocations failed
+  * with KERN_NO_SPACE. memory-outside=0 leaves the memory alone.
+  */
++#include <arm/erhai_late.h>
++_Static_assert(ARM_PGBYTES == 4096, "Erhai requires 4 KiB");
++SECURITY_READ_ONLY_LATE(unsigned int) erhai_late_radix_limit;
+ #define ARM_VM_OUTSIDE_RANGES 64
+ SECURITY_READ_ONLY_LATE(pmap_paddr_t)                   arm_vm_outside_base;
+ SECURITY_READ_ONLY_LATE(pmap_paddr_t)                   arm_vm_outside_end;
+@@ -655,10 +658,7 @@
+ 	arm_vm_outside_count++;
+ }
+
+-/*
+- * Read the loader's runs of free memory outside the span. Only memory below the span and inside the DRAM the
+- * device tree names counts: the page numbers of such pages lie between pmap_first_pnum and the page array.
+- */
++/* Read donated ranges only on the measured OPD2413 8 GiB bootstrap layout. */
+ static void
+ arm_vm_outside_init(void)
+ {
+@@ -666,43 +666,59 @@
+ 	const uint8_t *pairs, *reserved = NULL;
+ 	unsigned int pairs_size, reserved_size = 0;
+ 	uint32_t wanted = 1;
+-	uint64_t base, end;
+-	pmap_paddr_t low = ~(pmap_paddr_t)0, high = 0;
+-
++	uint64_t base, end, previous = 0, high = 0, total = 0;
++	unsigned limit_count = 0;
++	const erhai_bank *limits = erhai_ext_allowed(&limit_count);
++
++	/* A foreign memory layout must not turn into an implicit grant. */
+ 	PE_parse_boot_argn("memory-outside", &wanted, sizeof(wanted));
+-	if (!wanted || SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
+-	    SecureDTGetProperty(chosen, "darwinboot-memory-outside", (void const **)&pairs, &pairs_size) != kSuccess) {
++	if (!wanted || PAGE_SIZE != 4096 || gDramBase != ER_LBASE || gDramSize != ER_LO_BYTES ||
++	    gPhysBase != ER_MAIN || mem_size != ER_LIMIT - ER_MAIN ||
++	    SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
++	    SecureDTGetProperty(chosen, "darwinboot-memory-outside", (void const **)&pairs, &pairs_size) != kSuccess ||
++	    pairs_size != 1024) {
+ 		return;
+ 	}
+ 	if (SecureDTGetProperty(chosen, "darwinboot-memory-outside-kept", (void const **)&reserved, &reserved_size) != kSuccess) {
+ 		reserved = NULL;
+ 		reserved_size = 0;
+ 	}
+-	for (unsigned int i = 0; arm_vm_outside_pair(pairs, pairs_size, i, &base, &end); i++) {
+-		if (end <= base || base < gDramBase || end > gPhysBase || end - gDramBase > gDramSize) {
+-			continue;
+-		}
+-		arm_vm_outside_add(base, end, reserved, reserved_size, 0);
+-	}
+-	for (unsigned int i = 0; i < arm_vm_outside_count; i++) {
+-		low = MIN(low, arm_vm_outside_table[i].base);
+-		high = MAX(high, arm_vm_outside_table[i].end);
+-	}
+-	if (arm_vm_outside_count == 0) {
+-		return;
+-	}
+-	low &= ~((pmap_paddr_t)ARM_TT_TWIG_OFFMASK);
+-	high = (high + ARM_TT_TWIG_OFFMASK) & ~((pmap_paddr_t)ARM_TT_TWIG_OFFMASK);
+-	if (high > gPhysBase) {
+-		high = gPhysBase & ~((pmap_paddr_t)ARM_TT_TWIG_OFFMASK);
+-	}
+-	/* The aperture's addresses for the span come out of the kernel's address space: no more than 4 GiB of it. */
+-	if (high <= low || high - low > ((pmap_paddr_t)4 << 30)) {
+-		arm_vm_outside_count = 0;
+-		return;
+-	}
+-	arm_vm_outside_base = low;
+-	arm_vm_outside_end = high;
++	if ((reserved_size & 15U) || reserved_size > 1024) return;
++	for (unsigned i = 0; arm_vm_outside_pair(reserved, reserved_size, i, &base, &end); ++i) {
++		if (end < base || end > ER_END) return;
++	}
++	bool hit_end = false;
++	for (unsigned i = 0; arm_vm_outside_pair(pairs, pairs_size, i, &base, &end); ++i) {
++		if (base == 0 && end == 0) { hit_end = true; continue; }
++		if (hit_end || base < previous || end <= base || end > ER_END ||
++		    ((base | end) & 4095) || (base < ER_LIMIT && end > ER_MAIN)) goto refuse;
++		previous = end;
++		/* Intersect the final post-EBS handoff, the board ceilings and
++		 * explicit exclusions. Never infer RAM from the gaps between runs. */
++		for (unsigned j = 0; j < limit_count; ++j) {
++			const uint64_t l = MAX(limits[j].lo, base);
++			const uint64_t h = MIN(limits[j].hi, end);
++			if (l < h) arm_vm_outside_add(l, h, reserved, reserved_size, 0);
++		}
++	}
++	previous = 0;
++	for (unsigned i = 0; i < arm_vm_outside_count; ++i) {
++		base = arm_vm_outside_table[i].base;
++		end = arm_vm_outside_table[i].end;
++		if (end <= base || previous > base || !erhai_ext_permitted(base) ||
++		    !erhai_ext_permitted(end - 4096)) goto refuse;
++		total += end - base;
++		if (base >= ER_LIMIT) high += end - base;
++		previous = end;
++	}
++	if (arm_vm_outside_count >= ARM_VM_OUTSIDE_RANGES || high < (4ULL << 30) ||
++	    total > ER_EXT_BYTES) goto refuse;
++	arm_vm_outside_base = ER_LBASE;
++	arm_vm_outside_end = ER_END;
++	erhai_late_radix_limit = ER_PP_LIMIT;
++	return;
++refuse:
++	arm_vm_outside_count = 0;
+ }
+
+ /* The runs of memory outside the span, in the order the loader listed them; false past the last. */
+@@ -1954,14 +1970,18 @@
+ 	assert((temp_ptov_table[ptov_index - 1].va + temp_ptov_table[ptov_index - 1].len) <= physmap_end);
+
+ 	if (arm_vm_outside_end != 0) {
+-		/* The span of memory outside: translated, mapped page by page when its pages are adopted. */
+-		if (__improbable(ptov_index >= PTOV_TABLE_SIZE)) {
+-			panic("%s: PTOV table limit exceeded by the memory outside the span", __func__);
+-		}
+-		temp_ptov_table[ptov_index].pa = arm_vm_outside_base;
+-		temp_ptov_table[ptov_index].va = arm_vm_outside_va;
+-		temp_ptov_table[ptov_index].len = arm_vm_outside_end - arm_vm_outside_base;
+-		++ptov_index;
++		/* Three compact translations. Do not alias the 30 GiB physical hole.
++		 * Only the one-page probe can populate a PTE, never this metadata. */
++		if (__improbable(ptov_index + 3 > PTOV_TABLE_SIZE ||
++		    !erhai_ext_mode(arm_vm_outside_base, arm_vm_outside_end))) {
++			panic("Erhai outside aperture layout mismatch");
++		}
++		temp_ptov_table[ptov_index++] = (ptov_table_entry){ ER_LBASE,
++			arm_vm_outside_va, ER_LO_BYTES };
++		temp_ptov_table[ptov_index++] = (ptov_table_entry){ ER_HBASE,
++			arm_vm_outside_va + ER_LO_BYTES, ER_MID_BYTES };
++		temp_ptov_table[ptov_index++] = (ptov_table_entry){ ER_LIMIT,
++			arm_vm_outside_va + ER_LO_BYTES + ER_MID_BYTES, ER_END - ER_LIMIT };
+ 	}
+
+ 	// Sort in descending order of segment length.  LUT traversal is linear, so largest (most likely used)
+@@ -2219,7 +2239,7 @@
+ 		 * On 16 KiB pages an L1 entry spans 64 GiB (exceeding the kernel VA budget below the static region),
+ 		 * so align to 32 MiB twig boundaries instead.
+ 		 */
+-		const vm_map_size_t length = arm_vm_outside_end - arm_vm_outside_base;
++		const vm_map_size_t length = erhai_ext_bytes(arm_vm_outside_base, arm_vm_outside_end);
+ #if __ARM_16K_PG__
+ 		const vm_map_address_t under = (gVirtBase & ~((vm_map_address_t)ARM_TT_TWIG_OFFMASK)) - ((vm_map_address_t)4 << 30);
+ 		arm_vm_outside_va = under - ROUND_TWIG(length);
+--- a/osfmk/arm/pmap/pmap_data.h
++++ b/osfmk/arm/pmap/pmap_data.h
+@@ -60,11 +60,12 @@
+  * We keep track of extra metadata on kernel-managed pages compared to other
+  * pages (usually iBoot carved out memory or I/O).
+  */
++#include <arm/erhai_late.h>
+ extern pmap_paddr_t vm_first_phys, vm_last_phys;
+
+ /**
+- * Memory outside the managed span (arm_vm_init.c, arm_vm_outside_base): a second
+- * range [vm_outside_first_phys, vm_outside_last_phys) below vm_first_phys whose
++ * Memory outside the managed span (arm_vm_init.c, arm_vm_outside_base): three compact
++ * intervals within [vm_outside_first_phys, vm_outside_last_phys) whose
+  * pages become kernel-managed one by one as they are adopted. A bit in
+  * vm_outside_valid marks an adopted page; its entries in the per-page tables
+  * follow those of the span, from index vm_outside_first_index.
+@@ -85,13 +86,9 @@
+ static inline bool
+ pa_valid(pmap_paddr_t pa)
+ {
+-	if (__probable(pa >= vm_first_phys)) {
+-		return pa < vm_last_phys;
+-	}
+-	if ((pa < vm_outside_first_phys) || (pa >= vm_outside_last_phys)) {
+-		return false;
+-	}
+-	const unsigned int page = (unsigned int)atop(pa - vm_outside_first_phys);
++	if (__probable(pa >= vm_first_phys && pa < vm_last_phys)) return true;
++	const unsigned page = erhai_ext_page(vm_outside_first_phys, vm_outside_last_phys, pa);
++	if (page == ER_OUT_NONE) return false;
+ 	return (os_atomic_load(&vm_outside_valid[page / 64], relaxed) >> (page % 64)) & 1;
+ }
+
+@@ -116,10 +113,11 @@
+ static inline unsigned int
+ pa_index(pmap_paddr_t pa)
+ {
+-	if (__probable(pa >= vm_first_phys)) {
++	if (__probable(pa >= vm_first_phys && pa < vm_last_phys)) {
+ 		return (unsigned int)atop(pa - vm_first_phys);
+ 	}
+-	return vm_outside_first_index + (unsigned int)atop(pa - vm_outside_first_phys);
++	const unsigned page = erhai_ext_page(vm_outside_first_phys, vm_outside_last_phys, pa);
++	return page == ER_OUT_NONE ? ER_OUT_NONE : vm_outside_first_index + page;
+ }
+
+ /**
+@@ -133,7 +131,7 @@
+ 	if (__probable(pai < vm_outside_first_index)) {
+ 		return vm_first_phys + ((pmap_paddr_t)pai << PAGE_SHIFT);
+ 	}
+-	return vm_outside_first_phys + ((pmap_paddr_t)(pai - vm_outside_first_index) << PAGE_SHIFT);
++	return erhai_ext_pa(vm_outside_first_phys, vm_outside_last_phys, pai - vm_outside_first_index);
+ }
+
+ /* See the definition of pv_head_table for more information. */
+--- a/osfmk/arm/pmap/pmap_data.c
++++ b/osfmk/arm/pmap/pmap_data.c
+@@ -636,7 +636,7 @@
+
+ 	/* Number of VM pages that span all of kernel-managed memory, then those of the memory outside the span. */
+ 	extern pmap_paddr_t arm_vm_outside_base, arm_vm_outside_end;
+-	const unsigned int outside_pages = (unsigned int)atop(arm_vm_outside_end - arm_vm_outside_base);
++	const unsigned int outside_pages = (unsigned int)atop(erhai_ext_bytes(arm_vm_outside_base, arm_vm_outside_end));
+ 	unsigned int npages = (unsigned int)atop(mem_size) + outside_pages;
+ 	const vm_size_t outside_valid_size = ((outside_pages + 63) / 64) * sizeof(uint64_t);
+
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -2965,7 +2965,7 @@
+ 	 *	pmap_expand().
+ 	 */
+ 	/* A page's offset in the object is its index in the per-page tables: the span's pages, then those outside it. */
+-	_vm_object_allocate(mem_size + (vm_outside_last_phys - vm_outside_first_phys), pmap_object, VM_MAP_SERIAL_SPECIAL);
++	_vm_object_allocate(mem_size + erhai_ext_bytes(vm_outside_first_phys, vm_outside_last_phys), pmap_object, VM_MAP_SERIAL_SPECIAL);
+ 	pmap_object->copy_strategy = MEMORY_OBJECT_COPY_NONE;
+
+ 	/*
+@@ -7961,23 +7961,19 @@
+ boolean_t
+ pmap_has_managed_page(ppnum_t first, ppnum_t last)
+ {
+-	if (ptoa(first) >= vm_last_phys) {
+-		return FALSE;
+-	}
+-	if (ptoa(last) < vm_first_phys) {
+-		/* Below the span only the adopted pages of the memory outside it are managed. */
+-		for (ppnum_t pn = first; pn <= last; pn++) {
+-			if (ptoa(pn) >= vm_outside_last_phys) {
+-				break;
+-			}
+-			if (pa_valid(ptoa(pn))) {
+-				return TRUE;
+-			}
+-		}
+-		return FALSE;
+-	}
+-
+-	return TRUE;
++	if (first > last) return FALSE;
++	if (ptoa(first) < vm_last_phys && ptoa(last) >= vm_first_phys) return TRUE;
++	if (!erhai_ext_mode(vm_outside_first_phys, vm_outside_last_phys)) return FALSE;
++	unsigned count;
++	const erhai_bank *r = erhai_ext_allowed(&count);
++	for (unsigned i=0; i<count; ++i) {
++		const ppnum_t l = MAX(first, (ppnum_t)atop(r[i].lo));
++		const ppnum_t h = MIN(last, (ppnum_t)atop(r[i].hi-1));
++		for (ppnum_t pn=l; pn<=h; ++pn) {
++			if (pa_valid(ptoa(pn))) return TRUE;
++		}
++	}
++	return FALSE;
+ }
+
+ /*
+@@ -7990,10 +7986,8 @@
+ {
+ 	const pmap_paddr_t pa = ptoa(pn);
+
+-	if ((pa < vm_outside_first_phys) || (pa >= vm_outside_last_phys)) {
+-		return KERN_INVALID_ARGUMENT;
+-	}
+-	const unsigned int page = (unsigned int)atop(pa - vm_outside_first_phys);
++	const unsigned page = erhai_ext_page(vm_outside_first_phys, vm_outside_last_phys, pa);
++	if (page == ER_OUT_NONE || !erhai_ext_permitted(pa)) return KERN_INVALID_ARGUMENT;
+ 	const uint64_t bit = 1ULL << (page % 64);
+ 	if (os_atomic_load(&vm_outside_valid[page / 64], relaxed) & bit) {
+ 		return KERN_ALREADY_IN_SET;
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -2980,10 +2980,19 @@
+
+ __startup_func
+ __attribute__((noinline))
++/* Select the radix extent before the first returned boot page is inserted.
++ * Upper pages can only become visible after vm_page_create_canonical inserts them. */
++extern unsigned int erhai_late_radix_limit;
++static inline uint32_t
++erhai_radix_size(void)
++{
++	return MAX(erhai_late_radix_limit, vm_pages_first_pnum) - pmap_first_pnum;
++}
++
+ static vm_page_radix_node_t
+ vm_pages_radix_init_root(uint32_t *levelp)
+ {
+-	uint32_t max_index = vm_pages_first_pnum - pmap_first_pnum - 1;
++	uint32_t max_index = erhai_radix_size() - 1;
+ 	vm_page_radix_node_t root;
+ 	uint32_t level;
+ 	vm_size_t size;
+@@ -3036,7 +3045,7 @@
+ vm_page_t
+ vm_pages_radix_next(uint32_t *cursor, ppnum_t *pnum)
+ {
+-	const uint32_t max_index = vm_pages_first_pnum - pmap_first_pnum;
++	const uint32_t max_index = erhai_radix_size();
+ 	vm_page_radix_node_t node;
+ 	uint32_t level, index;
+
+@@ -3162,7 +3171,7 @@
+ 		vm_page_for_ppnum_panic(pnum);
+ 	}
+
+-	if (pnum >= vm_pages_first_pnum + vm_pages_count) {
++	if (pnum >= vm_pages_first_pnum + vm_pages_count && pnum >= erhai_late_radix_limit) {
+ 		/*
+ 		 * We could receive requests for pages which are beyond the xnu's managed space. (eg: ECC errors)
+ 		 * These need to be handled gracefully, so we return VM_PAGE_NULL here.
+@@ -3170,6 +3179,6 @@
+ 		return VM_PAGE_NULL;
+ 	}
+
+-	if (__probable(pnum >= vm_pages_first_pnum)) {
++	if (__probable(pnum >= vm_pages_first_pnum && pnum - vm_pages_first_pnum < vm_pages_count)) {
+ 		return vm_page_get(pnum - vm_pages_first_pnum);
+ 	}

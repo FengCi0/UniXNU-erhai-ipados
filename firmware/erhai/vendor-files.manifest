@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# OnePlus Pad 2 Pro (erhai / OPD2413) stock firmware inventory
+# Release: OPD2413_11.C.34_1340_202607031844
+# Archive SHA-256: 71bd5d0cf23b2a46e7b134a3a362c3703322aaaaf3a9951938c827d8b3a67bde
+#
+# Origin: yzddmr6/onepluspad-2pro-macos pins/vendor-firmware.lock.toml
+# Extract from your own device or official OnePlus OPD2413 OTA using:
+#   python3 scripts/extract-erhai-firmware.py --help
+# Extracted blobs live under .cache/firmware/erhai/ and are NEVER committed to Git.
+#
+# Format: <target-relpath> | <partition-image> | <member-path> | <bytes> | <sha256>
+
+# UEFI SecParti configuration
+SecParti.cfg | uefi.img | FV/A1E235DE-E825-4591-9623-C43175811826/SecParti.cfg/RAW | 4984 | 6970a330bd67203e7d6c05046ad5bf2f2f5e15cb239bfbbe0f33a556339d1c5e
+
+# Adreno 830 (gen80000) GPU & GMU microcode
+Adreno830/gen80000_gmu.bin | vendor.img | /firmware/gen80000_gmu.bin | 88896 | 1ad8175e6cd01ea76c64d20b83600038c52dd29844b48d57b11b769b038863a5
+Adreno830/gen80000_sqe.fw | vendor.img | /firmware/gen80000_sqe.fw | 111892 | 9c8f009bea112d7c06dd2ccb67e889999459e53b92f0f4859f5ea0db067ad6b5
+Adreno830/gen80000_aqe.fw | vendor.img | /firmware/gen80000_aqe.fw | 25340 | f04cb97e1e629b9003a26c5670b8f7e5b7bfeca95d35b2abd581fd8672efed20
+Adreno830/gen80000_zap.mbn | vendor.img | /firmware/gen80000_zap.mbn | 12088 | 06ae284fff4c953bdd0da2e628a28d531cfa6503e6a982fcbc3b7f75cc6b3746
+
+# Novatek NT36536 touch firmware (CSOT XN242 3392x2400 panel, DTBO overlay property)
+novatek/nt36536-xn242.bin | dtbo.img | nt36536@0/firmware-data-0 | 258048 | 3e3596895975b28459b1937ea35c819b96386b82cbdcc9c61592af8488db702b
+
+# Qualcomm WCN7860 (peach) Wi-Fi 7 firmware (OPD2413 / OPD2409)
+WCN7860/amss20.bin | modem.img | /image/peach/amss20.bin | 6840384 | f89a5348a4076d4db062eb335ac97b5fb028397bd3d21c96a837fb138503d84e
+WCN7860/phy_ucode20.elf | modem.img | /image/peach/phy_ucode20.elf | 290816 | fbe4ea920c38454b12d612f7c16e68a572a714aeca60d65c994abe1b516b24ba
+WCN7860/aux_ucode20.elf | modem.img | /image/peach/aux_ucode20.elf | 61440 | 5360d1b26c3b2458f3df30a0c690a17bc0f4b6952f36b805810061ff9be7995b
+WCN7860/bdwlan.elf | odm.img | /etc/wifi/peach/bdwlan.elf | 125264 | 5cbfe14329b1db894cb621fb3d65b161014f5d51594b44690b9466fe406ef953
+WCN7860/regdb.bin | odm.img | /etc/wifi/peach/regdb.bin | 24278 | 3e6136068496e6ea03bb1fec4cf84c418fd72687104aeda2f5930d5407e815be
+WCN7860/qdss_trace_config_v2.cfg | modem.img | /image/peach/qdss_trace_config_v2.cfg | 6241 | 17a855ff76656f3f8ea2571e2523a52a20d0ce036f42bd5728dcae49425ad889
+
+# Qualcomm Iris VPU 3.5 hardware video codec firmware
+Sm8750Video/vpu35_4v.mbn | vendor.img | /firmware/vpu35_4v.mbn | 2417352 | 4fbe0a9709449bbb714a20acad9503b5e4e8feff51e0b76988370d1e753f9c65
+
+# Optional OPD2415 (OnePlus Pad 3) Wi-Fi board data override
+# WCN7860/opd2415/bdwlan.elf | odm.img | /etc/wifi/peach/bdwlan.elf | 125264 | 8d7fd146170a4307b1b1c1aaac8acbf2316e740567e6e276ae8a88a470a6f79d

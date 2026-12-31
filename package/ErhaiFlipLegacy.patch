@@ -1,0 +1,49 @@
+--- NativeLegacyDisplay.cpp
++++ NativeLegacyDisplay.cpp
+@@ -13,4 +13,5 @@
+ #include "NativeTimedPresent.h"
+ #include "NativeDpuBackend.h"
++#include "ErhaiFlipPolicy.h"
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOMemoryDescriptor.h>
+@@ -59,4 +60,6 @@
+ // client reports the GPU copy done (native_legacy_gpu_complete). A refused offer or a failed copy uses the CPU copy below and is counted.
+ // format: NGP_BGRX8888, or for a half-float surface NGP_RGBA16F_LINEAR / NGP_RGBA16F_ENCODED (the client converts it on the GPU).
++extern "C" bool erhai_dpu_submit(OSObject *, OSObject *, IOMemoryDescriptor *, uint64_t,
++                                  bool (*)(OSObject *,uint64_t,bool,IOMemoryDescriptor *), const erhai_flip::Layout *);
+ extern "C" bool native_legacy_gpu_offer(void *display,IOMemoryDescriptor *,uint64_t stride,uint32_t width,uint32_t height,uint32_t format);
+ // Optional board GPU DCVS demand hint when a direct-scanout swap enters a producer fence wait.
+@@ -545,4 +548,5 @@
+         validated[0]=request;validatedAt[0]=us;validatedAtMach[0]=mt;
+     }
++#include "ErhaiFlipLegacy.inc"
+     const OriginalLegacySwapRequest *gpuRequest=nullptr;
+     uint64_t gpuTraceRequest=0;
+@@ -1633,4 +1637,5 @@
+         stopVsync();
+         transferred=false;for(unsigned i=0;i<8;++i){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}
++        erhaiPending=nullptr;erhaiRetry=nullptr;++erhaiTicket;
+         gpuRequest=nullptr;gpuRetired=false;
+         // The timer and cancellation must take ownership of a request on the same work loop.
+@@ -1846,4 +1851,5 @@
+             directToBoot();
+             noteScanTaken(request,&scanBlank);
++            if(erhaiQueue(request,nullptr,nullptr,blankLength))return;
+             if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
+                 bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {
+@@ -1955,4 +1961,9 @@
+         if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
+         directToBoot();
++        // The dedicated worker retires a direct request only after the DPU
++        // latch. An incompatible request restores the boot framebuffer first.
++        const auto layout=erhai_flip::classify(nativeFull && width==erhai_flip::kWidth && height==erhai_flip::kHeight,
++            surfW,surfH,sourceStride,format,planes,allocation,memory->getLength(),gpuBypass || directOn);
++        if(erhaiQueue(request,surface,memory,length,layout))return;
+         noteScanTaken(request,&scanBlank);
+         stat(7);note(7,-1,request);
+@@ -2148,4 +2159,5 @@
+         hasBackendLayout=false;
+         for(unsigned i=0;i<8;++i){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}
++        erhaiPending=nullptr;erhaiRetry=nullptr;++erhaiTicket;
+         gpuRequest=nullptr;gpuRetired=false;transferred=false;pendingSwapTime=0;timedKickDeferred=false;
+ #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS

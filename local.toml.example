@@ -1,0 +1,11 @@
+# Copy to local.toml (gitignored) to override source paths or pass local seeds on your Mac.
+#
+# Example: point NativeMetal to a local checkout of deanu/NativeMetal-A830
+# [[source]]
+# kind = "driver"
+# name = "NativeMetal"
+# local = "../NativeMetal-A830"
+#
+# Example: point UniXNU / uefi-sheng checkouts when invoking scripts/package.sh
+# [local]
+# drivers = "../local-drivers"
