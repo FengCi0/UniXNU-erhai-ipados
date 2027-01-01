@@ -43,7 +43,7 @@ def check_structure():
     assert board['power']['battery_layout'] == 'oplus'
     assert board['power']['glink_channel'] == 'PMIC_RTR_ADSP_APPS'
     assert board['power']['fixed_pd_mv'] == 9000
-    assert board['power']['fixed_pd_max_input_ua'] == 3000000
+    assert board['power']['fixed_pd_max_input_ua'] == 2000000
 
     cfg_hdr = (HERE.parent / 'ErhaiBoardConfig.h').read_text()
     macros = dict(re.findall(r'^#define\s+(ERHAI_\w+)\s+([^\s/]+)', cfg_hdr, re.M))

@@ -650,7 +650,9 @@ connectors = [
 [power]
 battery_layout = "oplus"
 fixed_pd_mv = 9000
-fixed_pd_max_input_ua = 3000000
+# Conservative stock OPD2413 oplus-chg-erhai-common.dtsi fixed-PD input limit (9 V / 2 A = 18 W);
+# PM8550B hardware ceiling (3 A) remains opt-in via erhai-charge-max-ma boot-arg.
+fixed_pd_max_input_ua = 2000000
 otg_boost_ma = 1250
 glink_channel = "PMIC_RTR_ADSP_APPS"
 charge_pump = "sc8547a"

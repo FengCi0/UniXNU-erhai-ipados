@@ -34,7 +34,8 @@ namespace erhai_battery {
 constexpr uint32_t kPdUp = 0x1fffffffu;
 constexpr uint32_t kDefaultFixedMv = ERHAI_FIXED_PD_MV;
 constexpr uint32_t kDefaultMaxInputUA = ERHAI_FIXED_PD_MAX_INPUT_UA;
-constexpr uint32_t kWarmMaxInputUA = 2000000u;
+constexpr uint32_t kWarmMaxInputUA = 1500000u;
+constexpr uint32_t kPumpSource5VUA = 2000000u;
 constexpr uint32_t kMinConfigInputMa = 500u;
 constexpr uint32_t kMaxConfigInputMa = 3000u;
 constexpr uint32_t kUcsiConnector = ERHAI_UCSI_CONNECTOR;
@@ -334,7 +335,7 @@ struct Reader {
         model = {};
         model.fixedMv = kDefaultFixedMv;
         model.maxInputUA = maxInputUA;
-        model.pumpSourceUA = kWarmMaxInputUA;
+        model.pumpSourceUA = kPumpSource5VUA;
         model.otgBoostMa = 0; // OTG boost disabled in iPadOS buck/PD mode
         sessionEpoch = linkGeneration = chargerGeneration = 0;
         publishedCycles = decided = decideAfter = setDone = relinks = sentFrames = 0;

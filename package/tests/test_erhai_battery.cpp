@@ -627,27 +627,27 @@ static void testWallChargerFixed9VAndNetCharging() {
     assert(h.reader.report.ucsiPdo[0] == 0x0a01912cu && h.reader.report.ucsiPdo[1] == 0x0002d12cu);
 
     // Verify safe Fixed 9 V sequencing: standby ICL (500 mA) BEFORE Pdo=9000,
-    // followed by raised FCC (6000 mA from ChargeEnvelope, capped at fccMaxUA) and 3000 mA ICL once VBUS >= 7.5 V.
+    // followed by raised FCC (6000 mA from ChargeEnvelope, capped at fccMaxUA) and 2000 mA ICL once VBUS >= 7.5 V.
     const int idxStandby = h.findSet(PBM_OP_USB_SET, PbmPropUsbInputLimit, 500000u, setBase);
     const int idxPdo9 = h.findSet(PBM_OP_BATTERY_SET, PbmPropOplusSetPdo, 9000u, setBase);
-    const int idxIcl3A = h.findSet(PBM_OP_USB_SET, PbmPropUsbInputLimit, 3000000u, setBase);
+    const int idxIcl2A = h.findSet(PBM_OP_USB_SET, PbmPropUsbInputLimit, 2000000u, setBase);
     const int idxFcc6A = h.findSet(PBM_OP_BATTERY_SET, PbmPropChargeControlLimit, 6000000u, setBase);
-    assert(idxStandby >= 0 && idxPdo9 > idxStandby && idxIcl3A > idxPdo9 && idxFcc6A > idxPdo9);
+    assert(idxStandby >= 0 && idxPdo9 > idxStandby && idxIcl2A > idxPdo9 && idxFcc6A > idxPdo9);
 
     assert(h.reader.report.path == uint8_t(erhaipower::Supply::Fixed9));
-    assert(h.reader.report.pdoSet == 9000 && h.reader.report.iclSet == 3000 && h.reader.report.fccSet == 6000);
-    assert(h.reader.report.input.vbus == 9020 && h.reader.report.input.ibus == 3000);
-    assert(h.reader.report.input.mw == 27060);
-    assert(h.reader.report.ma == 2600 && h.reader.report.charging == 1);
+    assert(h.reader.report.pdoSet == 9000 && h.reader.report.iclSet == 2000 && h.reader.report.fccSet == 6000);
+    assert(h.reader.report.input.vbus == 9020 && h.reader.report.input.ibus == 2000);
+    assert(h.reader.report.input.mw == 18040);
+    assert(h.reader.report.ma == 1600 && h.reader.report.charging == 1);
     assert(h.reader.service->flags.at("IsCharging"));
     assert(h.reader.service->numbers.at("ErhaiInputVoltageMV") == 9020);
-    assert(h.reader.service->numbers.at("ErhaiInputPowerMW") == 27060);
+    assert(h.reader.service->numbers.at("ErhaiInputPowerMW") == 18040);
 
     // Run past 90 seconds continuously to verify zero dropout / zero spurious resets.
     h.runMs(90000, 100);
     assert(h.reader.report.path == uint8_t(erhaipower::Supply::Fixed9));
-    assert(h.reader.report.charging == 1 && h.reader.report.input.vbus == 9020 && h.reader.report.input.ibus == 3000);
-    puts("PASS OnePlus 100 W wall charger: UCSI 0x0240 commit, 6 PDOs, 9V/3A net charging sustained >90 s");
+    assert(h.reader.report.charging == 1 && h.reader.report.input.vbus == 9020 && h.reader.report.input.ibus == 2000);
+    puts("PASS OnePlus 100 W wall charger: UCSI 0x0240 commit, 6 PDOs, 9V/2A net charging sustained >90 s");
 }
 
 static void testAdspStallRearmRecovery() {
@@ -667,19 +667,19 @@ static void testAdspStallRearmRecovery() {
     assert(offIdx >= 0);
     const int onIdx = h.findSet(PBM_OP_BATTERY_SET, PbmPropOplusChargeEnable, 1u, size_t(offIdx) + 1);
     assert(onIdx > offIdx);
-    assert(h.reader.report.charging == 1 && h.reader.report.input.ibus == 3000);
+    assert(h.reader.report.charging == 1 && h.reader.report.input.ibus == 2000);
     puts("PASS ADSP stall recovery: ChgEn 0 -> 1 re-arm restores charging after 60 s stall");
 }
 
 static void testConnectorThermalDeratingAndHotCutoff() {
     Harness h;
     h.sim.setOnePlus100W();
-    // Warm USB connector (66 C >= 65 C) caps Fixed 9 V entry to 2.0 A (18 W).
+    // Warm USB connector (66 C >= 65 C) caps Fixed 9 V entry to 1.5 A (13.5 W).
     h.sim.usbConnMc = 66000;
     h.runMs(12000, 25);
     assert(h.reader.report.path == uint8_t(erhaipower::Supply::Fixed9));
-    assert(h.reader.report.iclSet == 2000);
-    assert(h.reader.report.input.ibus == 2000);
+    assert(h.reader.report.iclSet == 1500);
+    assert(h.reader.report.input.ibus == 1500);
 
     // Over-temperature connector (81 C >= 80 C) latches hot cutoff & suspends buck input.
     const size_t hotBase = h.sim.sets.size();
@@ -695,15 +695,15 @@ static void testConnectorThermalDeratingAndHotCutoff() {
     h.runMs(6000, 25);
     assert(h.reader.report.connHot == 1 && h.reader.report.input.ibus == 0);
 
-    // Once both connectors cool <= 70 C, releases input suspension (0xffffffff) and resumes 9 V / 3 A.
+    // Once both connectors cool <= 70 C, releases input suspension (0xffffffff) and resumes 9 V / 2 A.
     h.sim.usbConnMc = 40000;
     h.sim.battConnMc = 38000;
     h.runMs(16000, 25);
     assert(h.reader.report.connHot == 0);
     assert(h.findSet(PBM_OP_USB_SET, PbmPropUsbInputLimit, 0xffffffffu, hotBase) >= 0);
     assert(h.reader.report.path == uint8_t(erhaipower::Supply::Fixed9));
-    assert(h.reader.report.iclSet == 3000 && h.reader.report.charging == 1);
-    puts("PASS Connector NTC warm 2 A derating, 80 C hot cutoff + suspend, 70 C hysteresis recovery");
+    assert(h.reader.report.iclSet == 2000 && h.reader.report.charging == 1);
+    puts("PASS Connector NTC warm 1.5 A derating, 80 C hot cutoff + suspend, 70 C hysteresis recovery");
 }
 
 static void testShutdownRollback9VTo5V() {
@@ -749,7 +749,14 @@ static void testKillSwitchAndCustomCap() {
         assert(capped.reader.report.path == uint8_t(erhaipower::Supply::Fixed9));
         assert(capped.reader.report.iclSet == 1800);
     }
-    puts("PASS erhai-charge=0 read-only kill-switch and erhai-charge-max-ma input cap");
+    {
+        Harness opt3a(/*enableControl=*/true, /*maxInputUA=*/3000000u);
+        opt3a.sim.setOnePlus100W();
+        opt3a.runMs(12000, 25);
+        assert(opt3a.reader.report.path == uint8_t(erhaipower::Supply::Fixed9));
+        assert(opt3a.reader.report.iclSet == 3000);
+    }
+    puts("PASS erhai-charge=0 read-only kill-switch and erhai-charge-max-ma (1.8 A / 3.0 A opt-in)");
 }
 
 static void testFaultsQuietRelinkAndMalformedFrames() {

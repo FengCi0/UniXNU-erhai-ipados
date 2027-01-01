@@ -124,7 +124,7 @@ namespace erhai {
 #define ERHAI_CHARGE_PUMP_IRQ_GPIO      163U
 #define ERHAI_USBSS_SBU_I2C_ADDR        0x0EU
 #define ERHAI_FIXED_PD_MV               9000U
-#define ERHAI_FIXED_PD_MAX_INPUT_UA     3000000U
+#define ERHAI_FIXED_PD_MAX_INPUT_UA     2000000U
 #define ERHAI_UCSI_CONNECTOR            1U
 
 #ifdef __cplusplus
