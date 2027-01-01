@@ -119,12 +119,15 @@ def main():
             subprocess.run([str(out)], check=True, timeout=60)
 
         # 3. Upstream SM8750 ChargeModel & UCSI contract host tests.
+        pe_o = tmp / 'PortEvents.o'
+        subprocess.run([*cc, '-std=c11', *flags, *inc, '-DSM8750_PORT_EVENTS_TEST',
+                        '-c', str(POWER / 'Sm8750Power/PortEvents.c'), '-o', str(pe_o)], check=True)
         for name, src, extra in (
             ('charge', POWER / 'tests/charge.cpp', []),
             ('contract_host', POWER / 'Sm8750Power/tests/contract_host.cpp', []),
             ('contract_init_host', POWER / 'Sm8750Power/tests/contract_init_host.cpp', []),
             ('port_events_host', POWER / 'Sm8750Power/tests/port_events_host.cpp',
-             [str(POWER / 'Sm8750Power/PortEvents.c'), '-DSM8750_PORT_EVENTS_TEST']),
+             [str(pe_o), '-DSM8750_PORT_EVENTS_TEST']),
         ):
             out = tmp / name
             subprocess.run([*cxx, '-std=c++20', *flags, *inc,
