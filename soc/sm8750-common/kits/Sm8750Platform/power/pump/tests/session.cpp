@@ -1302,7 +1302,7 @@ void eightyWatts() {
 }
 }  // namespace
 
-int main() {
+inline void referenceSessionScenarios() {
     frames();
     handshake();
     notSvooc();
@@ -1336,3 +1336,6 @@ int main() {
     eightyWatts();
     puts("pump session: 31 scenarios ok");
 }
+#ifndef ERHAI_SESSION_FIXTURE_ONLY
+int main() { referenceSessionScenarios(); }
+#endif

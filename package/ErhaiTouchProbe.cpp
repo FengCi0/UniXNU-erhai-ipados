@@ -21,6 +21,10 @@ extern "C" void erhai_live_input(uint64_t);
 #include "ErhaiStage3aLogic.h"
 #include "ErhaiTouchWake.h"
 #include "TouchSpiTiming.h"
+#if defined(ERHAI_USB_REMOTE) && ERHAI_USB_REMOTE
+#include "ErhaiUsbTouch.h"
+extern "C" volatile int native_hid_input_results[8];
+#endif
 
 extern "C" {
 char native_touch_rows[4][120];
@@ -48,6 +52,9 @@ namespace {
 static void (*volatile gTouchSink)(void *) = nullptr;
 static void *volatile gTouchSinkContext = nullptr;
 static volatile uint32_t gTouchStarted = 0;
+#if defined(ERHAI_USB_REMOTE) && ERHAI_USB_REMOTE
+static erhai_usb_touch_detail::Queue gUsbTouch{};
+#endif
 
 struct TlmmPin {
     IOMemoryMap *map = nullptr;
@@ -370,17 +377,59 @@ static void publishContacts(const erhai_stage3a::TouchContacts &c) {
         native_touch_xs[i] = c.xs[i];
         native_touch_ys[i] = c.ys[i];
     }
+#if defined(ERHAI_USB_REMOTE) && ERHAI_USB_REMOTE
+    // Scrub inactive slots while the publication sequence is still odd.
+    for (unsigned i = c.count; i < 10u; ++i) {
+        native_touch_ids[i] = 0;
+        native_touch_xs[i] = 0;
+        native_touch_ys[i] = 0;
+    }
+#endif
     native_touch_count = c.count;
     __asm__ volatile("dmb ish" ::: "memory");
     __atomic_add_fetch(&native_touch_seq, 1u, __ATOMIC_RELEASE);
     if (c.count > 0u) {
+#if !defined(ERHAI_USB_REMOTE) || !ERHAI_USB_REMOTE
         native_touch_last_x = c.xs[0];
         native_touch_last_y = c.ys[0];
+#endif
         native_touch_contacts = native_touch_contacts + 1u;
     }
     void (*sink)(void *) = __atomic_load_n(&gTouchSink, __ATOMIC_ACQUIRE);
     if (sink) sink(gTouchSinkContext);
 }
+
+#if defined(ERHAI_USB_REMOTE) && ERHAI_USB_REMOTE
+static uint64_t usbTouchNow() {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000000ULL;
+}
+
+static bool usbTouchReady() {
+    return &native_legacy_panel_off != nullptr &&
+           !__atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) &&
+           __atomic_load_n(&gTouchSink, __ATOMIC_ACQUIRE) != nullptr;
+}
+
+static bool sendUsbContact(const erhai_stage3a::TouchContacts &c) {
+    // The original sink executes touchAction synchronously. A release is
+    // always published, even if the session has expired or the panel is dark.
+    if (c.count && (!usbTouchReady() || !erhai_usb_remote_active())) return false;
+    const uint32_t before = __atomic_load_n(&native_touch_hid_reports, __ATOMIC_ACQUIRE);
+    publishContacts(c);
+    return __atomic_load_n(&native_touch_hid_reports, __ATOMIC_ACQUIRE) != before &&
+           __atomic_load_n(&native_hid_input_results[6], __ATOMIC_ACQUIRE) == 0;
+}
+
+static void usbTouchIdle(bool sensorIdle) {
+    if (!sensorIdle || !usbTouchReady()) {
+        gUsbTouch.interrupt(sendUsbContact);
+    } else if (gUsbTouch.armIfIdle()) {
+        gUsbTouch.tick(usbTouchNow(), erhai_usb_remote_active(), sendUsbContact);
+    }
+}
+#endif
 
 static void touchWorkerThread(void *, wait_result_t) {
     native_touch_step = 1u;
@@ -428,10 +477,17 @@ static void touchWorkerThread(void *, wait_result_t) {
     native_touch_irq_stats[0] = 1u;
 
     bool hadContacts = false;
+#if defined(ERHAI_USB_REMOTE) && ERHAI_USB_REMOTE
+    // Initial setup succeeded. After an unsuccessful reload, stay inhibited
+    // until a valid physical contact or a successful controller self-check.
+    bool usbSensorReady = true;
+#endif
 #ifdef ERHAI_A830_TOUCH
     erhai_stage3a::TouchGpuHint gpuHint{};
 #endif
+#if !defined(ERHAI_USB_REMOTE) || !ERHAI_USB_REMOTE
     bool loggedFirstContact = false;
+#endif
     bool wasDark = false;
     unsigned badFrames = 0;
 
@@ -439,6 +495,9 @@ static void touchWorkerThread(void *, wait_result_t) {
         const bool panelDark = (&native_legacy_panel_off != nullptr) &&
                                (__atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u);
         if (panelDark) {
+#if defined(ERHAI_USB_REMOTE) && ERHAI_USB_REMOTE
+            gUsbTouch.interrupt(sendUsbContact);
+#endif
             if (!wasDark) {
                 wasDark = true;
                 if (hadContacts) {
@@ -453,13 +512,20 @@ static void touchWorkerThread(void *, wait_result_t) {
         if (wasDark) {
             wasDark = false;
             IOSleep(500);
+#if defined(ERHAI_USB_REMOTE) && ERHAI_USB_REMOTE
+            usbSensorReady = spi.checkAlive() || spi.downloadFirmware(native_touch_firmware);
+#else
             if (!spi.checkAlive()) {
                 (void)spi.downloadFirmware(native_touch_firmware);
             }
+#endif
             spi.armIrqLatch();
         }
 
         if (!spi.irqLatched()) {
+#if defined(ERHAI_USB_REMOTE) && ERHAI_USB_REMOTE
+            usbTouchIdle(usbSensorReady && !hadContacts && !badFrames);
+#endif
             IOSleep(erhaitouch::kDrainYieldMs);
             continue;
         }
@@ -475,6 +541,9 @@ static void touchWorkerThread(void *, wait_result_t) {
             native_touch_frames = native_touch_frames + 1u;
 
             if (erhaitouch::isRecoveryFrame(frame, sizeof(frame))) {
+#if defined(ERHAI_USB_REMOTE) && ERHAI_USB_REMOTE
+                gUsbTouch.interrupt(sendUsbContact);
+#endif
                 if (hadContacts) {
                     erhai_stage3a::TouchContacts empty{};
                     publishContacts(empty);
@@ -482,13 +551,20 @@ static void touchWorkerThread(void *, wait_result_t) {
                 }
                 IOLog("ErhaiTouch: recovery frame (0x77x6), reloading cascade firmware\n");
                 IOSleep(50);
+#if defined(ERHAI_USB_REMOTE) && ERHAI_USB_REMOTE
+                usbSensorReady = spi.downloadFirmware(native_touch_firmware);
+#else
                 (void)spi.downloadFirmware(native_touch_firmware);
+#endif
                 spi.armIrqLatch();
                 badFrames = 0;
                 break;
             }
 
             if (!erhai_stage3a::ntFrameChecksumOk(frame, sizeof(frame))) {
+#if defined(ERHAI_USB_REMOTE) && ERHAI_USB_REMOTE
+                gUsbTouch.interrupt(sendUsbContact);
+#endif
                 if (++badFrames == 3u && hadContacts) {
                     erhai_stage3a::TouchContacts empty{};
                     publishContacts(empty);
@@ -500,6 +576,12 @@ static void touchWorkerThread(void *, wait_result_t) {
             badFrames = 0;
             native_touch_valid = native_touch_valid + 1u;
             const erhai_stage3a::TouchContacts contacts = erhai_stage3a::decodeNt36536Frame(frame, spi.wide);
+#if defined(ERHAI_USB_REMOTE) && ERHAI_USB_REMOTE
+            // No overlap: publish the synthetic tip-up before physical down.
+            if (contacts.count) usbSensorReady = true;
+            if (contacts.count || hadContacts) gUsbTouch.interrupt(sendUsbContact);
+            else usbTouchIdle(usbSensorReady);
+#endif
             if (contacts.count > 0u || hadContacts) {
 #ifdef ERHAI_A830_TOUCH
                 uint64_t nowNs = 0;
@@ -513,6 +595,7 @@ static void touchWorkerThread(void *, wait_result_t) {
                 }
 #endif
                 publishContacts(contacts);
+#if !defined(ERHAI_USB_REMOTE) || !ERHAI_USB_REMOTE
                 if (!loggedFirstContact && contacts.count > 0u) {
                     loggedFirstContact = true;
                     snprintf(native_touch_rows[2], sizeof(native_touch_rows[2]),
@@ -520,6 +603,7 @@ static void touchWorkerThread(void *, wait_result_t) {
                              contacts.ids[0], contacts.xs[0], contacts.ys[0], native_touch_hid_reports);
                     IOLog("%s\n", native_touch_rows[2]);
                 }
+#endif
                 hadContacts = contacts.count > 0u;
             }
         }
@@ -527,6 +611,16 @@ static void touchWorkerThread(void *, wait_result_t) {
 }
 
 }  // namespace
+
+#if defined(ERHAI_USB_REMOTE) && ERHAI_USB_REMOTE
+extern "C" int erhai_usb_touch(unsigned x0, unsigned y0, unsigned x1, unsigned y1, unsigned ms) {
+    return gUsbTouch.submit(x0, y0, x1, y1, ms, usbTouchNow(),
+                            usbTouchReady() && erhai_usb_remote_active());
+}
+
+extern "C" int erhai_usb_touch_state(void) { return gUsbTouch.state(); }
+extern "C" void erhai_usb_touch_cancel(void) { gUsbTouch.cancel(); }
+#endif
 
 extern "C" void native_touch_set_sink(void (*sink)(void *), void *context) {
     gTouchSinkContext = context;

@@ -97,11 +97,23 @@ struct ChargeModel {
 
     // The channel was rebuilt: the firmware kept its state, the replies were
     // lost. A write sequence goes on with the step whose answer was lost.
-    void transportReset() { levers.forget(); }
+    void transportReset() {
+#ifdef ERHAI_IPADOS27
+        if (online || levers.inFlight) revokeInput();
+#endif
+        levers.forget();
+    }
     // The charger service restarted: its input votes are gone too, and a
     // write sequence in progress lost its earlier steps. What the pump path
     // learnt about this attachment stays, and so does a PPS revert owed.
     void firmwareReset() {
+#ifdef ERHAI_IPADOS27
+        if (online || levers.inFlight || revoked) {
+            revokeInput();
+            levers.forget();
+            return;
+        }
+#endif
         const PumpRoute pump = supply.pump;
         const bool dirty = supply.ppsDirty;
         const uint16_t ppsMa = supply.ppsMa;
@@ -113,7 +125,13 @@ struct ChargeModel {
         otgRequest = otgReady = otgVbus = otgMaTried = false;
     }
     // After a system sleep the firmware may have changed anything.
-    void wake() { levers.forget(); }
+    void wake() {
+#ifdef ERHAI_IPADOS27
+        transportReset();
+#else
+        levers.forget();
+#endif
+    }
 
     void ack(int result, uint64_t now) {
         if (!levers.inFlight) return;
@@ -146,6 +164,11 @@ struct ChargeModel {
     }
 
     Write decide(const Facts &in, uint64_t now) {
+#ifdef ERHAI_IPADOS27
+        // This must precede the in-flight check. Losing the USB role or
+        // a safety observation also revokes an already published pump want.
+        if (revoked || !verifiedInput(in)) return stopUnverified(in);
+#endif
         // A buck sample belongs to the decision that read it.
         if (levers.inFlight) { pumpWant.buckSampled = false; pumpWant.buckUA = 0; return {}; }
         // While the port sources VBUS the bus is ours, not a supply: charging
@@ -231,6 +254,109 @@ struct ChargeModel {
     }
 
 private:
+#ifdef ERHAI_IPADOS27
+    // Never inherit a raised contract or a D+/D- reservation across an
+    // ambiguous attachment. A fresh, dedicated source is required on every
+    // tick, including between consecutive writes of the PPS entry script.
+    bool revoked = false;
+
+    bool verifiedInput(const Facts &f) const {
+        if (!qualifiedSupply(f) || f.stop || f.inputSuspend || otgRequest || otgBoostMa ||
+            fixedMv != 9000 || !maxInputUA || !validLimit(f.limit) ||
+            f.battery.capacity > 10000 || f.battery.mv < 2500 || f.battery.mv >= 4600 ||
+            f.battery.temp < 0 || f.battery.temp >= 510 || f.pump.faulted || f.pump.blocked ||
+            f.usb.vbusUV < PumpRoute::idleMinUV || f.usb.vbusUV >= Supply::maxUV) return false;
+        const Source s = classify(f, fixedMv);
+        const uint32_t type = f.usb.adapterType;
+        if (f.usb.realKnown && (f.usb.realType == 1 || f.usb.realType == 3 || f.usb.realType == 17)) return false;
+        if (f.port.pd) {
+            if (!s.listed || !s.dedicated || (type != 6 && type != 8)) return false;
+        } else if (type != 2 && !(type >= 0x80 && type <= 0x82)) return false;
+        if (s.hvdcp && (!f.usb.maxKnown || !f.usb.maxUA || f.usb.maxUA > 10000000)) return false;
+        if (supply.path == Supply::Fixed9 && (!s.fixedUA || s.fixedUA < supply.lockedUA)) return false;
+        if (supply.path == Supply::Qc9 && (!supply.qcSource(s) || f.usb.maxUA < supply.lockedUA)) return false;
+        if (!f.usb.iclUA && !supply.pump.open && !supply.pump.closing && !supply.suspended &&
+            !supply.ppsDirty) return false;
+        if (supply.path == Supply::Base && !supply.ppsDirty && !supply.pdoTouched && !supply.qcTouched &&
+            f.usb.vbusUV > PumpRoute::idleMaxUV) return false;
+        const auto &r = supply.pump;
+        if (!r.open) return ppsScript != PpsScript::Entry && ppsScript != PpsScript::Request;
+        if (r.acked && f.pump.seen != r.openSeq) return false;
+        if (r.kind == PumpWant::Svooc) return s.dcp && f.pump.ready;
+        if (!f.pump.ppsReady || !s.apdo || s.apdo != ppsApdo || !f.usb.ppsMaxKnown ||
+            !f.usb.ppsMaxMa || f.usb.ppsMaxMa > 5000 || s.ppsMa < ppsLimitMa || !f.battery.fccMaxKnown ||
+            !f.battery.fccKnown || !f.battery.fccMaxUA || f.battery.fccMaxUA < ppsFccUA) return false;
+        if (f.pump.seen == r.openSeq && f.pump.end == PumpStatus::Running &&
+            (f.pump.ppsWantMv > 10500 || f.pump.ppsWantMa > s.ppsMa ||
+             f.pump.ppsCellMa > ppsPumpsMa || f.pump.ppsTargetMa > s.ppsMa)) return false;
+        if (ppsScript == PpsScript::Entry || ppsScript == PpsScript::Request) {
+            const unsigned idx = ppsScript == PpsScript::Entry ? 2 : 0;
+            if (f.pump.seen != r.openSeq || f.pump.end != PumpStatus::Running ||
+                f.pump.ppsWantMv != levers.script.steps[idx].value ||
+                f.pump.ppsWantMa != levers.script.steps[idx+1].value ||
+                (f.limit && f.limit < kLimitMax && f.battery.capacity >= 100 * f.limit)) return false;
+        }
+        return true;
+    }
+
+    void revokeInput() {
+        if (revoked) return;
+        revoked = true;
+        // Keep the outstanding lever and consume its ACK exactly once,
+        // but never allow that ACK to advance a cancelled script.
+        levers.scripted = false;
+        levers.script = {};
+        ppsScript = PpsScript::None;
+        withdraw(0); // revoked sessions require confirmation, never a timeout
+        supply.leave();
+        supply.pump.evidence = false;
+        ppsApdo = ppsMinMv = ppsMaxMv = ppsLimitMa = ppsGrantMa = 0;
+        publish(0);
+        // Only de-escalation is allowed, even if the original facts
+        // return before the outstanding ACK. Do not restore a saved
+        // charge enable, FCC or high input vote to an unknown source.
+        auto &sc = levers.script;
+        sc.haltOnRefusal = false;
+        sc.add(ChgEn, 0);
+        if (supply.ppsDirty) {
+            sc.add(PpsMv, Supply::defaultMv);
+            sc.add(Mos, 0);
+            sc.add(FastAllow, 0);
+            sc.add(PpsEn, 0);
+        }
+        if (supply.pdoTouched || supply.ppsDirty) sc.add(Pdo, Supply::defaultMv);
+        if (supply.qcTouched) sc.add(Qc, Supply::defaultMv);
+    }
+
+    Write stopUnverified(const Facts &f) {
+        if (!online && !revoked && !levers.inFlight && !supply.ppsDirty &&
+            !supply.raisedPath() && !supply.pump.open && !levers.script.active()) return {};
+        revokeInput();
+        if (levers.inFlight || !f.guard.boardMatched) return {};
+        // No timeout may stand in for a pump-off acknowledgement.
+        if (supply.pump.closing &&
+            (f.pump.seen != pumpWant.sequence || f.pump.end == PumpStatus::Running || f.pump.delivering)) return {};
+        if (levers.script.active()) {
+            levers.pending = levers.script.steps[levers.script.at];
+            levers.scripted = levers.inFlight = true;
+            pendingOffline = false;
+            return levers.pending;
+        }
+        // Re-arm only after an observed disconnect, never merely on a
+        // transient VBUS dip or recovery of the old connector snapshot.
+        if (!levers.script.refused && f.usb.known && !f.usb.online && f.usb.vbusUV < PumpRoute::presentUV &&
+            f.port.known && !f.port.connected && f.guard.connectorAgeMs <= 3000 &&
+            !f.pump.delivering && f.pump.end != PumpStatus::Running) {
+            ChargeModel clean;
+            clean.fixedMv = fixedMv; clean.maxInputUA = maxInputUA;
+            clean.pumpSourceUA = pumpSourceUA; clean.otgBoostMa = otgBoostMa;
+            clean.pumpWant.attachment = pumpWant.attachment + 1;
+            clean.pumpWant.sequence = pumpWant.sequence + 1;
+            *this = clean;
+        }
+        return {};
+    }
+#endif
     // qcom_battmgr_otg_init and qcom_battmgr_otg_worker. First (before any
     // charging write): the boost off as soon as the sink is gone. Last: source
     // detection enabled once per service generation; the boost on only after
@@ -284,6 +410,14 @@ private:
     // erhai_pps_available's source limit: the APDO, its current capped at
     // 5 A and by the grant (USB property 36) once read.
     void ppsCaps(const Facts &f, const Source &s) {
+#ifdef ERHAI_IPADOS27
+        // An earlier PPS grant cannot fill in for a missing or withdrawn one.
+        if (!s.portKnown || !s.listed || !s.dedicated || !f.usb.ppsMaxKnown ||
+            !f.usb.ppsMaxMa || f.usb.ppsMaxMa > 5000) {
+            ppsApdo = ppsMinMv = ppsMaxMv = ppsLimitMa = ppsGrantMa = 0;
+            return;
+        }
+#endif
         if (!online) { ppsApdo = 0; ppsMinMv = ppsMaxMv = ppsLimitMa = ppsGrantMa = 0; return; }
         if (f.usb.ppsMaxKnown && f.usb.ppsMaxMa) ppsGrantMa = uint16_t(f.usb.ppsMaxMa);
         if (!s.portKnown) return;
@@ -399,10 +533,16 @@ private:
 
     // The cell side lets the pump start or keep running (can_probe).
     bool pumpCellOk(const Facts &f) const {
+#ifdef ERHAI_IPADOS27
+        if (!qualifiedSupply(f)) return false;
+#endif
         return cell.phase != Cell::Full && !cell.disable && !cell.timeLimited && !held && !f.stop && !f.inputSuspend;
     }
     // The driver and the cell supervisor permit a raised input.
     bool raiseAllowed(const Facts &f) const {
+#ifdef ERHAI_IPADOS27
+        if (!qualifiedSupply(f) || fixedMv!=9000) return false;
+#endif
         return online && !f.stop && !f.inputSuspend && !cell.timeLimited && !cell.overVoltage &&
             cell.tempRegion != 0 && cell.tempRegion != 8;
     }
@@ -446,6 +586,11 @@ private:
             r.detected = f.usb.adapterType;
             r.detectedAt = now;
         }
+#ifdef ERHAI_IPADOS27
+        // Never probe a live, ambiguous or data-capable host by switching
+        // away its USB data lines. No speculative BrickID/Type-C takeover.
+        const bool dedicated = s.portKnown && !s.pd && (s.dcp || r.evidence);
+#else
         // A source that may be a charger gets one try per attachment, once
         // BC1.2 detection is over; no SVOOC answer, no second one.
         const bool guess = s.guess && !r.guessTried && now >= r.detectedAt + PumpRoute::guessMs;
@@ -453,6 +598,7 @@ private:
         // eligible until it reports its result, even though it used its try.
         const bool canClaimDpdm = !r.brickIdTried || (r.open && svooc);
         const bool dedicated = r.evidence || s.dedicated || (canClaimDpdm && s.brickId) || guess;
+#endif
         // Not measured is not hot: until a report saw the source online (3 s
         // at most) the connector gate says nothing.
         const bool reported = pumpWant.online && int32_t(st.seen - gateSeq) >= 0;

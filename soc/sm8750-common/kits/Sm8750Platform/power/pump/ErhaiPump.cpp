@@ -9,6 +9,24 @@
 // This driver is the only writer of the WCD939x USB subsystem. Anything else that is to change its switches (the SBU
 // or DisplayPort routing) goes through an export of this driver, so the paged accesses and the refusal while
 // DisplayPort holds the switch stay in one place.
+
+namespace erhaipump {
+// PPS only needs the primary pump. It can run without a GPIO mapping,
+// whereas Pin::latched() always reads MMIO and Pin::live() needs a slot.
+template <class Pin>
+inline bool pumpIrqLive(const Pin &pin, bool attached)
+{
+    return attached && pin.page && pin.s && pin.live();
+}
+
+template <class Pin>
+inline bool pumpIrqPending(const Pin &pin, bool attached, bool ready)
+{
+    return ready && pumpIrqLive(pin, attached) && pin.latched();
+}
+}
+
+#ifndef ERHAI_PUMP_IRQ_HOST_TEST
 #include <IOKit/IOService.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
@@ -686,7 +704,7 @@ void ErhaiPump::telemetry(uint64_t now)
     t.ready = status.ready;
     t.ppsReady = status.ppsReady;
     t.held = held;
-    t.irqLive = irqPin.live();
+    t.irqLive = pumpIrqLive(irqPin, irqAttached);
     t.end = status.end;
     t.responded = status.responded;
     t.delivering = status.delivering;
@@ -759,12 +777,12 @@ void ErhaiPump::run()
         IOLockUnlock(lock);
         if (leaving) break;
         if (resume) {
-            if (ready) irqPin.arm();
+            if (ready && pumpIrqLive(irqPin, irqAttached)) irqPin.arm();
             stepDue = true;
         }
         // The frame: the latch is cleared and the line enabled again before the handler runs, so an edge during
         // it is not lost.
-        if (ready && !held && irqPin.latched()) {
+        if (!held && pumpIrqPending(irqPin, irqAttached, ready)) {
             irqPin.clear();
             irqPin.arm();
             if (frame(wokeAt)) stepDue = true;
@@ -780,7 +798,7 @@ void ErhaiPump::run()
             Input in;
             in.want = feed.want;
             in.gauge = {feed.gaugeKnown, feed.soc, feed.temp, feed.mv, feed.ma, feed.gaugeAgeMs};
-            in.irqPendingSinceMs = irqPin.latched() ? uptimeMs() : 0;
+            in.irqPendingSinceMs = pumpIrqPending(irqPin, irqAttached, ready) ? uptimeMs() : 0;
             read_random(&random, sizeof random);
             const Output out = session->step(in);
             activeKind = in.want.kind;
@@ -917,3 +935,4 @@ void ErhaiPump::free()
     }
     IOService::free();
 }
+#endif // ERHAI_PUMP_IRQ_HOST_TEST

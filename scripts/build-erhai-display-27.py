@@ -33,6 +33,15 @@ BOARD_BRIDGES = [
     DEVICE / 'package/ErhaiLegacyDisplayBridge.cpp',
     DEVICE / 'package/ErhaiAudioBridge.cpp',
     DEVICE / 'package/ErhaiSpeakerBoot.cpp',
+    DEVICE / 'package/ErhaiBattery.cpp',
+    DEVICE / 'package/ErhaiBattery.h',
+    DEVICE / 'package/ErhaiUsbControl.cpp',
+    DEVICE / 'package/ErhaiUsbProtocol.h',
+    DEVICE / 'package/ErhaiUsbSession.h',
+    DEVICE / 'package/ErhaiUsbRemote.h',
+    DEVICE / 'package/ErhaiUsbPreview.h',
+    DEVICE / 'package/ErhaiUsbTouch.h',
+    DEVICE / 'package/ErhaiUsbDma.h',
     DEVICE / 'package/ErhaiBoardConfig.h',
     DEVICE / 'package/ErhaiTouchBoard.h',
     DEVICE / 'package/ErhaiStage3aLogic.h',
@@ -57,6 +66,21 @@ def require(v, why):
 
 def sha(p: Path) -> str:
     return hashlib.sha256(p.read_bytes()).hexdigest()
+
+def usb_peer_flags() -> tuple[str, ...]:
+    directory = os.environ.get('ERHAI_USB_PEER_DIR')
+    if not directory:
+        return ()
+    folder = Path(directory)
+    header = folder / 'ErhaiUsbPeer.h'
+    require(folder.is_absolute() and folder.resolve() == folder and folder.is_dir()
+            and not folder.is_relative_to(DEVICE.resolve()) and not header.is_symlink()
+            and set(folder.iterdir()) == {header} and header.is_file()
+            and header.stat().st_size < 1024, 'Expected an external public-only USB pairing directory')
+    require(re.fullmatch(rb'static constexpr unsigned char kErhaiUsbPeer\[65\] = \{0x04(?:,0x[0-9a-f]{2}){64}\};\n',
+                         header.read_bytes()), 'USB peer header has an invalid format')
+    require(not (DEVICE/'package/ErhaiUsbPeer.h').exists(), 'USB peer shadowed in package')
+    return ('-DERHAI_USB_PAIRED=1', '-I', str(folder))
 
 
 def discriminator(name: str) -> int:
@@ -528,6 +552,11 @@ extern "C" __attribute__((weak)) int boot_progress_pulse_anchor(uintptr_t,uint64
     sm8750_inc = device / 'soc/sm8750-common/kits/Sm8750Platform/common/include'
     touch_probe_o = out / 'ErhaiTouchProbe.o'
     touch_gpu = hardware_flip
+    remote = os.environ.get('ERHAI_USB_REMOTE', '0')
+    require(remote in ('0','1'), 'ERHAI_USB_REMOTE must be 0 or 1')
+    remote_flags = ('-DERHAI_USB_REMOTE=1',) if remote=='1' else ()
+    require(not remote_flags or (touch_gpu and usb_peer_flags()),
+            'Tethered preview requires paired USB and hardware scanout')
     if touch_gpu:
         platform = sm8750_inc.parents[1]
         thermal = platform / 'thermal'
@@ -574,7 +603,8 @@ extern "C" __attribute__((weak)) int boot_progress_pulse_anchor(uintptr_t,uint64
         (out / 'ErhaiAudioFrontend.h').write_text(
             '#pragma once\nnamespace erhai_frontend { constexpr unsigned inputChannels = 2; }\n')
         dirs = [out, audio, reach, sm8750_inc, common/'log', adsp, common/'fat',
-                common/'mdt', common/'scm', common/'smmu', platform/'gpu/Sm8750Gpu/adreno830']
+                common/'mdt', common/'scm', common/'smmu', platform/'gpu/Sm8750Gpu/adreno830',
+                platform/'power/protocol', platform/'power']
         aflags = ('-DERHAI_IPADOS27=1', '-mgeneral-regs-only', '-O2',
                   *(x for path in dirs for x in ('-I', str(path))))
         sources = [*(adsp/n for n in ('Sm8750Adsp.cpp', 'Sm8750AdspFirmware.c', 'QcomGlink.c',
@@ -582,7 +612,7 @@ extern "C" __attribute__((weak)) int boot_progress_pulse_anchor(uintptr_t,uint64
                     'QcomQrtr.c', 'QrtrPorts.c')), common/'fat/FatVolume.c', common/'mdt/QcomMdt.c',
                    *(audio/n for n in ('Aw88261.cpp', 'HardwareJobs.cpp', 'PcmDma.cpp', 'ErhaiAudio.cpp')),
                    *(reach/n for n in ('AudioSequence.c', 'Sm8750Gpr.c', 'Sm8750AudioReach.c',
-                                       'Sm8750AudioDevice.cpp')), pkg/'ErhaiSpeakerBoot.cpp']
+                                       'Sm8750AudioDevice.cpp')), pkg/'ErhaiSpeakerBoot.cpp', pkg/'ErhaiBattery.cpp']
         bsd = json.loads((root/'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/kern_exec.o.json')
                          .read_text().strip().rstrip(','))
         for source in sources:
@@ -592,13 +622,21 @@ extern "C" __attribute__((weak)) int boot_progress_pulse_anchor(uintptr_t,uint64
                             source, obj, extra=aflags, is_c=True)
             else:
                 compile_rec(cpp_rec, source, obj, extra=('-std=gnu++20', *aflags))
-            if source.name in ('ErhaiAudio.cpp', 'Sm8750AudioDevice.cpp'):
+            if source.name in ('ErhaiAudio.cpp', 'Sm8750AudioDevice.cpp', 'ErhaiBattery.cpp'):
                 dest = out/(source.stem + '.late.o')
                 run([objcopy, '--remove-section=__DATA,__mod_init_func',
                      '--globalize-symbol=__GLOBAL__sub_I_' + source.name, obj, dest])
                 obj = dest
             extra_objs.append(obj)
         print(f'Erhai audio: {len(sources)} source objects, IOService + output-only AudioReach')
+        pairing = usb_peer_flags()
+        usb_obj = out/'ErhaiUsbControl.o'
+        usb_dirs = [platform/'usb/Sm8750Dwc3', platform/'wifi/Sm8750Wifi', common/'include', common, dpu]
+        compile_rec(cpp_rec, pkg/'ErhaiUsbControl.cpp', usb_obj,
+                    extra=('-std=gnu++20', '-DERHAI_IPADOS27=1', '-mgeneral-regs-only', '-O2',
+                           *pairing, *remote_flags, *(x for path in usb_dirs for x in ('-I', str(path)))))
+        extra_objs.append(usb_obj)
+        print('Erhai battery: PMIC read-only. USB control:', 'paired' if pairing else 'disabled')
 
         # Static WCN. Reuse FatVolume, the SPMI/DRV-2 locks and
         # native UFS reads. modem_a/image/peach is always tried first; only the
@@ -691,6 +729,7 @@ extern "C" __attribute__((weak)) int boot_progress_pulse_anchor(uintptr_t,uint64
 
     compile_rec(cpp_rec, pkg / 'ErhaiTouchProbe.cpp', touch_probe_o,
                 extra=('-mgeneral-regs-only', '-I', str(device / 'drivers/ErhaiBoard/touch'),
+                       *remote_flags,
                        *(['-DERHAI_A830_TOUCH=1'] if touch_gpu else [])))
     btn_probe_o = out / 'ErhaiButtonProbe.o'
     compile_rec(cpp_rec, pkg / 'ErhaiButtonProbe.cpp', btn_probe_o,
@@ -826,7 +865,15 @@ extern "C" __attribute__((weak)) int boot_progress_pulse_anchor(uintptr_t,uint64
         'kits/erhai/ErhaiBacklightProbe.cpp',
     ]
     if touch_gpu:
-        tracked_sources += ['kits/erhai/ErhaiSpeakerBoot.cpp']
+        tracked_sources += ['kits/erhai/'+n for n in ('ErhaiSpeakerBoot.cpp', 'ErhaiBattery.cpp',
+                            'ErhaiBattery.h', 'ErhaiUsbControl.cpp', 'ErhaiUsbDma.h', 'ErhaiUsbProtocol.h',
+                            'ErhaiUsbSession.h', 'ErhaiUsbRemote.h', 'ErhaiUsbPreview.h', 'ErhaiUsbTouch.h')]
+        tracked_sources += ['Sm8750Platform/usb/Sm8750Dwc3/'+p.name
+                            for p in sorted((platform/'usb/Sm8750Dwc3').glob('*.h'))]
+        tracked_sources += ['Sm8750Platform/power/'+n for n in
+                            ('ErhaiChargeInput.h', 'ChargeFacts.h', 'ChargePump.h',
+                             'Sm8750Power/ChargeContract.h', 'protocol/BatteryBattmgr.h', 'protocol/BatteryText.h',
+                             'ErhaiPortContract.h', 'ErhaiBaseSupply.h', 'BatteryWire.h', 'ErhaiPdCheck.h', 'ErhaiBuck.h', 'ErhaiFixed.h')]
         tracked_sources += ['Sm8750Platform/'+str(p.relative_to(platform)) for p in sources if p.is_relative_to(platform)]
     source_sha256 = {rel: sha(root / rel) for rel in tracked_sources if (root / rel).is_file()}
     (out / 'build-report.json').write_text(json.dumps({

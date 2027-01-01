@@ -926,6 +926,17 @@ void logReplyExpiredDiag(uint32_t opcode, uint32_t token, uint32_t port) {
         logged, opcode, token, port, gSlave, txH, txT, rxH, rxT, gGlink.broken, crash);
 }
 
+#if defined(ERHAI_IPADOS27) && defined(ERHAI_BASE5V_TRIAL)
+extern "C" void erhai_battery_control_pump(int (*)(Sm8750AdspChannel *,const void *,unsigned));
+// Only called on the GLINK thread, after draining pending RX. A failed
+// attempt is discarded. It must not enter the normal retrying audio queue.
+static int publishBatteryOnce(Sm8750AdspChannel *c,const void *data,unsigned n) {
+    if (!c || !c->glink || !c->glink->up || !gGlinkStarted || gGlink.broken ||
+        !gGlink.rx.head || !gGlink.rx.tail || *gGlink.rx.head!=*gGlink.rx.tail ||
+        strcmp(c->name,"PMIC_RTR_ADSP_APPS") || n>64) return -1;
+    return qcom_glink_send(&gGlink,c->glink,data,n)==QcomGlinkOk ? 0 : -1;
+}
+#endif
 void applyClients();
 void pumpSends();
 uint32_t gUnknownSeen, gReturnsSeen, gReturnRetrySeen, gReturnLogs;
@@ -952,6 +963,9 @@ void serviceGlink() {
             say("GLINK: the transport is broken (link generation %u)", gLinkTrack.generation);
         }
     }
+#if defined(ERHAI_IPADOS27) && defined(ERHAI_BASE5V_TRIAL)
+    erhai_battery_control_pump(publishBatteryOnce);
+#endif
     pumpSends();
     const uint32_t retired = gGlink.done_retried + gGlink.reply_retried;
     const uint32_t returns = gGlink.done_deferred + gGlink.reply_deferred + retired;

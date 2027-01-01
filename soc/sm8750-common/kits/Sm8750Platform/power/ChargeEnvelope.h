@@ -28,7 +28,10 @@ static const Step cool_soc20[] = {
 // 24976 sc8547a@6F svooc_charge_strategy: its 0_to_50 and 0_to_50_mid
 // little_cool_high and normal_low, and 0_to_50_high normal_low, start 4050/73.
 static const Step little_cool_high_soc20[] = {
-    {4050, 7300, 0}, {4230, 6100, 0}, {4230, 5000, 0}, {4230, 4000, 0}, {4380, 3900, 0},
+#ifndef ERHAI_IPADOS27
+    {4050, 7300, 0},
+#endif
+    {4230, 6100, 0}, {4230, 5000, 0}, {4230, 4000, 0}, {4380, 3900, 0},
     {4380, 3500, 0}, {4380, 3000, 0}, {4535, 2900, 0}, {4535, 2500, 0}, {4535, 2000, 0},
     {4535, 1500, 0}, {4545, 1000, 1},
 };
@@ -93,9 +96,101 @@ static const Curve curves[6][7] = {
      ERHAI_CURVE(little_cool_soc85), ERHAI_CURVE(little_cool_soc85), ERHAI_CURVE(cool_soc55),
      ERHAI_CURVE(warm_soc75)},
 };
+#ifdef ERHAI_IPADOS27
+// OPD2413 24926 inherits oplus-chg-24924.dtsi (OnePlusOSS sm8750
+// cc463675855a). Both PPS adapter families share these 42 curves.
+// The first cell field is 11 V throughout, the final field is zero.
+// The voltage ceiling and actual contract are enforced separately.
+namespace pps33 {
+static const Step cold[] = {
+    {4150, 3000, 0},
+    {4480, 2650, 0},
+    {4480, 2500, 0},
+    {4480, 2000, 0},
+    {4480, 1500, 0},
+    {4490, 1000, 1}
+};
+static const Step cool[] = {
+    {4150, 3000, 0},
+    {4200, 2950, 0},
+    {4480, 2500, 0},
+    {4480, 2000, 0},
+    {4480, 1500, 0},
+    {4490, 1000, 1}
+};
+static const Step normal[] = {
+    {4380, 3000, 0},
+    {4480, 2950, 0},
+    {4480, 2500, 0},
+    {4480, 2000, 0},
+    {4480, 1500, 0},
+    {4490, 1000, 1}
+};
+static const Step hot[] = {
+    {4380, 3000, 0},
+    {4460, 2950, 0},
+    {4460, 2500, 0},
+    {4460, 2000, 0},
+    {4460, 1500, 0},
+    {4470, 1000, 1}
+};
+static const Step warm[] = {
+    {4120, 3000, 0},
+    {4120, 2500, 0},
+    {4120, 2000, 0},
+    {4120, 1500, 0},
+    {4130, 1000, 1}
+};
+static const Step lowTail[] = {
+    {4480, 2000, 0},
+    {4480, 1500, 0},
+    {4490, 1000, 1}
+};
+static const Step midTail[] = {
+    {4480, 2500, 0},
+    {4480, 2000, 0},
+    {4480, 1500, 0},
+    {4490, 1000, 1}
+};
+static const Step highTail[] = {
+    {4480, 1500, 0},
+    {4490, 1000, 1}
+};
+static const Step warmTail[] = {
+    {4130, 1000, 1}
+};
+static const Step last[] = {
+    {4490, 1000, 1}
+};
+static const Step hotTail[] = {
+    {4460, 2500, 0},
+    {4460, 2000, 0},
+    {4460, 1500, 0},
+    {4470, 1000, 1}
+};
+static const Step hotEnd[] = {
+    {4460, 1500, 0},
+    {4470, 1000, 1}
+};
+static const Curve profile[6][7] = {
+    {ERHAI_CURVE(cold), ERHAI_CURVE(cool), ERHAI_CURVE(cool), ERHAI_CURVE(normal),
+     ERHAI_CURVE(normal), ERHAI_CURVE(hot), ERHAI_CURVE(warm)},
+    {ERHAI_CURVE(cold), ERHAI_CURVE(cool), ERHAI_CURVE(cool), ERHAI_CURVE(normal),
+     ERHAI_CURVE(normal), ERHAI_CURVE(hot), ERHAI_CURVE(warm)},
+    {ERHAI_CURVE(lowTail), ERHAI_CURVE(midTail), ERHAI_CURVE(cool), ERHAI_CURVE(normal),
+     ERHAI_CURVE(normal), ERHAI_CURVE(hot), ERHAI_CURVE(warm)},
+    {ERHAI_CURVE(highTail), ERHAI_CURVE(highTail), ERHAI_CURVE(lowTail), ERHAI_CURVE(lowTail),
+     ERHAI_CURVE(midTail), ERHAI_CURVE(hot), ERHAI_CURVE(warmTail)},
+    {ERHAI_CURVE(last), ERHAI_CURVE(last), ERHAI_CURVE(highTail), ERHAI_CURVE(highTail),
+     ERHAI_CURVE(lowTail), ERHAI_CURVE(hotTail), ERHAI_CURVE(warmTail)},
+    {ERHAI_CURVE(last), ERHAI_CURVE(last), ERHAI_CURVE(last), ERHAI_CURVE(last),
+     ERHAI_CURVE(highTail), ERHAI_CURVE(hotEnd), ERHAI_CURVE(warmTail)},
+};
+} // namespace pps33
+#endif
 #undef ERHAI_CURVE
 
-inline const Curve *select(int soc, int temp) {
+inline const Curve *selectFrom(const Curve (&profile)[6][7], int soc, int temp) {
     static const int socEnd[] = {20, 35, 55, 75, 85, 90};
     static const int tempEnd[] = {50, 120, 160, 210, 350, 440, 510};
     unsigned s, t;
@@ -105,7 +200,17 @@ inline const Curve *select(int soc, int temp) {
     for (t = 0; t < 7; t++)
         if (temp < tempEnd[t]) break;
     if (t == 7) return nullptr;
-    return &curves[s][t];
+    return &profile[s][t];
+}
+inline const Curve *select(int soc, int temp) {
+    return selectFrom(curves, soc, temp);
+}
+inline const Curve *selectPps(int soc, int temp) {
+#ifdef ERHAI_IPADOS27
+    return selectFrom(pps33::profile, soc, temp);
+#else
+    return select(soc, temp);
+#endif
 }
 
 // SUPERVOOC also accepts equality with the step voltage.

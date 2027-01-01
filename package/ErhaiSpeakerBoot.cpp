@@ -10,6 +10,7 @@
 #include "Sm8750Adsp.h"
 #include "Sm8750Scm.h"
 #include "ErhaiSpeaker.h"
+#include "ErhaiBattery.h"
 
 extern kmod_info_t g_kernel_kmod_info;
 Sm8750Scm *adreno830_scm(void);
@@ -23,8 +24,14 @@ bool erhai_speaker_service(void);
 namespace erhai_sound {
 uint32_t metrics[Words]{};
 static uint32_t requested,once;
-static void pmicState(void *,int up) {store(Pmic,up!=0);}
-static void pmicMessage(void *,const uint8_t *,uint32_t) {inc(PmicRx);}
+static void pmicState(void *,int up) {
+    store(Pmic,up!=0);
+    erhai_battery_link(up);
+}
+static void pmicMessage(void *,const uint8_t *data,uint32_t length) {
+    inc(PmicRx);
+    erhai_battery_receive(data,length);
+}
 static const OSMetaClass *lookup(const char *className) {
     const auto *s=OSSymbol::withCString(className);
     const auto *meta=s?OSMetaClass::getMetaClassWithName(s):nullptr;
@@ -65,13 +72,15 @@ static void bringUp(void *, wait_result_t) {
     if (!registerClasses()) {store(Launch,-3);return;}
     store(Volume,InitialVolume);
     static const Sm8750AdspClient passive={pmicState,pmicMessage};
-    if (!sm8750_adsp_channel("PMIC_RTR_ADSP_APPS",1024,8,0,&passive,nullptr)) {
+    auto *pmic=sm8750_adsp_channel("PMIC_RTR_ADSP_APPS",1024,8,0,&passive,nullptr);
+    if (!pmic) {
         store(Launch,-4);return;
     }
     if (!erhai_speaker_service()) {store(Launch,-5);return;}
     store(Launch,3);
     sm8750_adsp_start();
     store(Launch,4);
+    erhai_battery_start(pmic);
 }
 }
 extern "C" void sheng_adsp_probe(void) {
@@ -94,6 +103,7 @@ extern "C" void erhai_adsp_charger_domain(uint32_t state,uint32_t) {
     erhai_sound::store(erhai_sound::Domain,state);
 }
 extern "C" void erhai_adsp_charger_transport_lost(void) {
+    erhai_battery_transport_lost();
     erhai_sound::store(erhai_sound::Domain,0);
     erhai_sound::store(erhai_sound::Pmic,0);
 }
@@ -104,9 +114,18 @@ extern "C" void erhai_adsp_publish_irq(bool attached,uint32_t spi) {
 // BootLog's compact path does not visit the legacy macOS audio block.
 // Only numeric counters are copied. No PCM, extra polling or MMIO here.
 extern "C" int erhai_wifi_snapshot(char *,unsigned);
+extern "C" int erhai_usb_snapshot(char *,unsigned);
+static int compactExtras(char *dst,unsigned bytes) {
+    // Wi-Fi may append several more rows following a firmware fault.
+    if (!dst || !bytes) return 0;
+    int n=erhai_battery_snapshot(dst,bytes);
+    n+=erhai_charge_snapshot(dst+n,bytes-unsigned(n));
+    n+=erhai_usb_snapshot(dst+n,bytes-unsigned(n));
+    return n+erhai_wifi_snapshot(dst+n,bytes-unsigned(n));
+}
 extern "C" int erhai_speaker_snapshot(char *dst,unsigned bytes) {
     using namespace erhai_sound;
-    if (!dst || bytes<1024 || !read(Launch)) return erhai_wifi_snapshot(dst,bytes);
+    if (!dst || bytes<1024 || !read(Launch)) return compactExtras(dst,bytes);
     Sm8750AdspStatus s{};
     if (read(Launch)==4) sm8750_adsp_status(&s);
     const int n=snprintf(dst,bytes,
@@ -125,6 +144,6 @@ extern "C" int erhai_speaker_snapshot(char *dst,unsigned bytes) {
         read(StartIO),read(StartRC),read(StopIO),read(Volume),read(Mute),read(Controls),read(UnknownSelector),
         read(ZtsSlewActive),read(ZtsWraps));
     if (n<=0 || unsigned(n)>=bytes) return 0;
-    return n+erhai_wifi_snapshot(dst+n,bytes-unsigned(n));
+    return n+compactExtras(dst+n,bytes-unsigned(n));
 }
 #endif

@@ -265,11 +265,17 @@ private:
     static constexpr uint32_t kGaugeMaxAgeMs = 1000;   // not in Linux, which reads the gauge on every tick
     static constexpr int kStepDebounce = 4, kReservoMax = 4;
     static constexpr int kCellOvpMv = 4600, kCpOvpCeilingMv = 4800, kIbusAbortMa = 8000;
-    static constexpr int kBatteryAbortMa = 16000;      // 24976 sc8547a@6F oplus_spec,voocphy_ibat_over_current
+#ifdef ERHAI_IPADOS27
+    // OPD2413 project 24926. Pack overcurrent cutoffs are not bus targets.
+    static constexpr int kBatteryAbortMa = 13600, kPpsIbatMaxMa = 7400;
+    static constexpr unsigned kCodeCeiling = 61, kPpsMaxMa = 3000;
+#else
+    static constexpr int kBatteryAbortMa = 16000, kPpsIbatMaxMa = 11400;
+    static constexpr unsigned kCodeCeiling = 73, kPpsMaxMa = 5000;
+#endif
     static constexpr int kRestartMarginMv = 110, kRestartMarginCeilMv = 700, kCellMinValidMv = 2500;
     static constexpr int kSlaveEngageMa = 1400, kSlaveDisengageMa = 1100, kLegLimitMa = 4500;
     static constexpr int kUcpArmMa = 600, kLowIbusMa = 300;
-    static constexpr unsigned kCodeCeiling = 73;       // 24976 sc8547a@6F oplus_spec,voocphy_current_default
     static constexpr unsigned kCode67W = 61;           // the same property of 24924: 11 V at 6.1 A
     static constexpr int kVbusLowMv = 100, kVbusHighMv = 200, kNormalVbusMinMv = 2000, kNormalVbatMinMv = 2000;
     static constexpr int kVbattBase = 3404, kVbattDiv = 10, kVbattMax = 4654;
@@ -299,7 +305,6 @@ private:
     // written (erhai_pps.c), so it is not the stock's 5.5 V seed (V2132); the walk starts from it.
     static constexpr int kPpsTargetMv = 8400;
     static constexpr unsigned kPpsStartMa = 1000;      // PPS_START_DEF_CURR_MA_THIRD (V55, V1928-1934)
-    static constexpr unsigned kPpsMaxMa = 5000;        // pps_target_curr_ma, pps_max_curr_ma
     static constexpr int kPpsVbatMinMv = 3300, kPpsCollapseMv = 3800;
     // The pump's start window: floor100(2 * vbat) + PPS_START_VOL_THR_2_TO_1_450MV (V2184, V2242) up to
     // OPLUS_PPS_VOLT_UPDATE_200MV above it (V2251-2252).
@@ -311,8 +316,7 @@ private:
     static constexpr int kPpsStepMv = 40, kPpsStepOverMv = 100, kPpsBandMa = 100;
     // kPpsMinIbusMa: OPLUS_PPS_CP_DISCONNECT_CURR (V3682); under it kPpsLowPolls checks in a row end the session
     // (CURR_ABNORMAL_CNT, V3754, V3820-3828).
-    // kPpsIbatMaxMa: 24976 oplus,pps_charge oplus,pps_ibat_over_third, the row of its 55 W PPS (kPpsMaxMa at 11 V).
-    static constexpr int kPpsIbatMaxMa = 11400, kPpsMinIbusMa = 300;
+    static constexpr int kPpsMinIbusMa = 300;
     static constexpr unsigned kPpsLowPolls = 4;
     static constexpr unsigned kPpsLegMa = 4000;        // vendor virtual_cp input_curr_max_ma per pump
     static constexpr int kPpsLegTripMa = 4500;         // the IBUS_OCP of the board
@@ -1189,7 +1193,7 @@ private:
             if (model >= r.first && model <= r.last) return r.watts;
         return 0;
     }
-    // 24976 oplus,vooc oplus,vooc_power_max_w 80 clamps a faster model's rating.
+    // The adapter may advertise more than this board accepts.
     static unsigned adapterCap(uint8_t model) {
         const unsigned watts = adapterRating(model);
         if (watts >= 80) return kCodeCeiling;
@@ -2120,7 +2124,7 @@ private:
         } else {
             p.curveTemp = curveTemp(p.curveTemp, p.temp, &p.dir, &p.pending, &p.samples);
         }
-        const Curve *raw = select(p.curveSoc, p.temp), *curve = select(p.curveSoc, p.curveTemp);
+        const Curve *raw = selectPps(p.curveSoc, p.temp), *curve = selectPps(p.curveSoc, p.curveTemp);
         if (!raw || !curve || p.vbat < kPpsVbatMinMv ||
             ((entering || lastTemp != p.curveTemp) && p.vbat >= imin(cellCv(p.temp), cellCv(p.curveTemp))))
             return 0;
