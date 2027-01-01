@@ -239,11 +239,6 @@ struct Supply {
                 aiclDone = false;             // AICL runs once VBUS is at 9 V
             }
             takenAt = 0;
-#ifdef ERHAI_IPADOS27
-            // 24926 pd-iclmax-ma / qc-iclmax-ma, even if the HAL or the
-            // source reports 3 A. A smaller source grant still wins.
-            if (lockedUA > 2000000u) lockedUA = 2000000u;
-#endif
             // The 5 V pump-source vote is released, not restored, on the way back.
             if (!iclTouched) { iclSaved = vote ? releaseUA : f.usb.iclUA; iclTouched = true; }
             vote = false;

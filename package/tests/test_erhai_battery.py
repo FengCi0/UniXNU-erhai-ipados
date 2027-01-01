@@ -1,71 +1,137 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Replay the GET-only production battery worker and the separately gated 5 V trial."""
+"""Host verification of the OPD2413 SM8750 charging, UCSI, and battery stack.
+
+Runs on both macOS (xcrun --sdk macosx) and Linux (clang/gcc) with ASan+UBSan.
+"""
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import re
+import shutil
 import subprocess
+import sys
 import tomllib
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-PLATFORM = ROOT/'soc/sm8750-common/kits/Sm8750Platform'
-POWER = PLATFORM/'power'
+PLATFORM = ROOT / 'soc/sm8750-common/kits/Sm8750Platform'
+POWER = PLATFORM / 'power'
+
+
+def _can_link_asan(cxx_cmd):
+    with TemporaryDirectory() as d:
+        src = Path(d) / 'probe.cpp'
+        out = Path(d) / 'probe'
+        src.write_text('int main() { return 0; }\n')
+        res = subprocess.run([*cxx_cmd, '-fsanitize=address,undefined', str(src), '-o', str(out)],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return res.returncode == 0
+
+
+def toolchain():
+    if sys.platform == 'darwin':
+        return ['xcrun', '--sdk', 'macosx', 'clang'], ['xcrun', '--sdk', 'macosx', 'clang++']
+    for c_name, cxx_name in (('clang', 'clang++'), ('gcc', 'g++')):
+        cc, cxx = shutil.which(c_name), shutil.which(cxx_name)
+        if cc and cxx and _can_link_asan([cxx]):
+            return [cc], [cxx]
+    raise SystemExit('Missing host C/C++ compiler with ASan/UBSan runtime (clang/clang++ or gcc/g++)')
+
+
+def check_structure():
+    board = tomllib.loads((ROOT / 'board.toml').read_text())
+    assert board['power']['battery_layout'] == 'oplus'
+    assert board['power']['glink_channel'] == 'PMIC_RTR_ADSP_APPS'
+    assert board['power']['fixed_pd_mv'] == 9000
+    assert board['power']['fixed_pd_max_input_ua'] == 3000000
+
+    cfg_hdr = (HERE.parent / 'ErhaiBoardConfig.h').read_text()
+    macros = dict(re.findall(r'^#define\s+(ERHAI_\w+)\s+([^\s/]+)', cfg_hdr, re.M))
+    assert int(macros['ERHAI_FIXED_PD_MV'].rstrip('UuLl'), 0) == board['power']['fixed_pd_mv']
+    assert int(macros['ERHAI_FIXED_PD_MAX_INPUT_UA'].rstrip('UuLl'), 0) == board['power']['fixed_pd_max_input_ua']
+    assert int(macros['ERHAI_UCSI_CONNECTOR'].rstrip('UuLl'), 0) == 1
+
+    speaker = (HERE.parent / 'ErhaiSpeakerBoot.cpp').read_text()
+    battery = (HERE.parent / 'ErhaiBattery.cpp').read_text()
+    builder = (ROOT / 'scripts/build-erhai-display-27.py').read_text()
+
+    assert speaker.count('sm8750_adsp_channel("PMIC_RTR_ADSP_APPS",1024,8,0,') == 1
+    assert speaker.index('sm8750_adsp_start();') < speaker.index('erhai_battery_start(pmic);')
+    for name in ('link', 'receive', 'transport_lost', 'snapshot'):
+        assert f'erhai_battery_{name}(' in speaker
+    assert 'erhai_charge_snapshot(' in speaker
+    assert 'erhai_usb_snapshot(' in speaker and 'erhai_wifi_snapshot(' in speaker
+
+    # Single PMIC owner & hardware safety invariants in ErhaiBattery.cpp.
+    assert 'sm8750_adsp_channel(' not in battery and 'sm8750_adsp_start(' not in battery
+    assert battery.count('sm8750_adsp_send(') == 1
+    assert 'pagani_bm_init(&battery)' in battery
+    assert 'sm8750_contract_allow_firmware_pdos(&contract, 1)' in battery
+    assert 'model.otgBoostMa = 0' in battery
+    assert 'f.pump = {}' in battery
+    assert 'leverAllowed(w.lever)' in battery
+    assert 'systemWillShutdown(IOOptionBits specifier) override' in battery
+    assert 'erhai_battery_prepare_shutdown()' in battery
+    for stale in ('ERHAI_BASE5V_TRIAL', 'ERHAI_BUCK5V_TRIAL', 'ERHAI_FIXED_TRIAL', 'ERHAI_PD_TRIAL'):
+        assert stale not in battery
+
+    # Display archive builder compiles BatteryBattmgr.c alongside ErhaiBattery.cpp.
+    assert "platform/'power/protocol/BatteryBattmgr.c'" in builder
+    assert "pkg/'ErhaiBattery.cpp'" in builder
 
 
 def main():
-    board = tomllib.loads((ROOT/'board.toml').read_text())
-    assert board['power']['battery_layout'] == 'oplus'
-    assert board['power']['glink_channel'] == 'PMIC_RTR_ADSP_APPS'
-    speaker = (HERE.parent/'ErhaiSpeakerBoot.cpp').read_text()
-    battery = (HERE.parent/'ErhaiBattery.cpp').read_text()
-    assert speaker.count('sm8750_adsp_channel("PMIC_RTR_ADSP_APPS",1024,8,0,') == 1
-    assert speaker.index('sm8750_adsp_start();') < speaker.index('erhai_battery_start(pmic);')
-    for name in ['link', 'receive', 'transport_lost', 'snapshot']:
-        assert f'erhai_battery_{name}(' in speaker
-    assert 'erhai_usb_snapshot(' in speaker and 'erhai_wifi_snapshot(' in speaker
-    for forbidden in ('sm8750_adsp_channel(', 'sm8750_adsp_start(', 'PBM_OP_SET_NOTIFY',
-                      'PBM_OP_BATTERY_SET', 'PBM_OP_USB_SET', 'pagani_bm_set(',
-                      'receivePowerNotification(', 'PE_parse_boot_argn('):
-        assert forbidden not in battery
-    assert battery.count('sm8750_adsp_send(') == 1
-    assert '#if defined(ERHAI_BASE5V_TRIAL)' in battery
-    assert 'responses.failed() || responses.front()' in battery
-    assert 'routeEvents.read()!=base.witness' in battery
-    assert 'sm8750_adsp_send(channel,request,sizeof request)' in battery
-    assert '!trialPermitted(outgoing,countOut)' in battery and 'trialPermitted(packet,bytes)' in battery
-    assert 'return erhai_base::permitted(p,n)' in battery and 'return erhai_pd::permitted(p,n)' in battery
-    assert 'static_assert(!erhai_pd::kCanSetPower)' in battery
-    assert 'static_assert(!erhai_buck::kCanRaiseVoltage && !erhai_buck::kCanIncreaseLimit)' in battery
-    assert 'erhai_buck::sameLimit(packet,bytes)==authorizedSameLimit' in battery
-    assert 'send(dest,packet,bytes)==0' in battery
-    assert 'erhai_usb_charge_idle()==idle' in battery and 'events.read()==notices' in battery
-    adsp=(POWER/'Sm8750Power/Sm8750Adsp.cpp').read_text()
-    direct=adsp[adsp.index('static int publishBatteryOnce'):adsp.index('void applyClients();')]
-    assert 'qcom_glink_send(' in direct and 'sm8750_adsp_send' not in direct
-    assert adsp.index('qcom_glink_poll(&gGlink);') < adsp.index('erhai_battery_control_pump(publishBatteryOnce)')
-    flags = ['-O1', '-g', '-Wall', '-Wextra', '-Werror', '-DERHAI_IPADOS27=1',
-             '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-fno-omit-frame-pointer']
-    cc = ['xcrun', '--sdk', 'macosx']
+    check_structure()
+    cc, cxx = toolchain()
+    flags = [
+        '-O1', '-g', '-Wall', '-Wextra', '-Werror',
+        '-DERHAI_IPADOS27=1',
+        '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-fno-omit-frame-pointer',
+    ]
+    inc = [
+        '-I', str(HERE.parent),
+        '-I', str(POWER),
+        '-I', str(POWER / 'Sm8750Power'),
+        '-I', str(POWER / 'protocol'),
+        '-I', str(PLATFORM / 'common/include'),
+    ]
+
     with TemporaryDirectory() as d:
-        obj, exe = Path(d)/'ref.o', Path(d)/'battery'
-        # Only the host oracle links the complete protocol implementation.
-        subprocess.run([*cc, 'clang', '-std=c11', *flags, '-c', POWER/'protocol/BatteryBattmgr.c',
-                        '-o', obj], check=True)
-        subprocess.run([*cc, 'clang++', '-std=c++20', *flags, '-I', HERE.parent,
-                        '-I', POWER, '-I', POWER/'Sm8750Power', '-I', POWER/'protocol',
-                        '-I', PLATFORM/'common/include', HERE/'test_erhai_battery.cpp',
-                        obj, '-o', exe], check=True)
-        subprocess.run([exe], check=True, timeout=60)
-        for case in ('port_contract.cpp','base_supply.cpp','pd_check.cpp','buck.cpp','fixed.cpp'):
-            subprocess.run([*cc, 'clang++', '-std=c++20', *flags, '-I', HERE.parent, '-I', HERE,
-                            '-I', POWER, '-I', POWER/'Sm8750Power', '-I', POWER/'protocol',
-                            '-I', PLATFORM/'common/include', POWER/'tests'/case, obj, '-o', exe], check=True)
-            subprocess.run([exe], check=True, timeout=60)
-        assert 'erhai_charge_snapshot(' in speaker
-        subprocess.run([*cc, 'clang++', '-std=c++20', *flags, '-I', POWER,
-                        '-I', POWER/'Sm8750Power', '-I', POWER/'protocol',
-                        POWER/'tests/charge_input.cpp', obj, '-o', exe], check=True)
-        subprocess.run([exe], check=True, timeout=60)
+        tmp = Path(d)
+        bm_o = tmp / 'BatteryBattmgr.o'
+        subprocess.run([*cc, '-std=c11', *flags, '-c', str(POWER / 'protocol/BatteryBattmgr.c'),
+                        '-o', str(bm_o)], check=True)
+
+        # 1. Full OPD2413 ErhaiBattery.cpp + BatteryBattmgr.c + ChargeModel + UCSI replay.
+        exe = tmp / 'test_erhai_battery'
+        subprocess.run([*cxx, '-std=c++20', *flags, *inc,
+                        str(HERE / 'test_erhai_battery.cpp'), str(bm_o), '-o', str(exe)], check=True)
+        subprocess.run([str(exe)], check=True, timeout=60)
+
+        # 2. Upstream SM8750 BatteryBattmgr.c & BatteryWire.h C protocol tests.
+        for name, src in (
+            ('battmgr', POWER / 'protocol/Test/battmgr.c'),
+            ('wire', POWER / 'tests/wire.c'),
+        ):
+            out = tmp / name
+            subprocess.run([*cc, '-std=c11', *flags, '-I', str(POWER / 'protocol'),
+                            str(src), str(bm_o), '-o', str(out)], check=True)
+            subprocess.run([str(out)], check=True, timeout=60)
+
+        # 3. Upstream SM8750 ChargeModel & UCSI contract host tests.
+        for name, src, extra in (
+            ('charge', POWER / 'tests/charge.cpp', []),
+            ('contract_host', POWER / 'Sm8750Power/tests/contract_host.cpp', []),
+            ('contract_init_host', POWER / 'Sm8750Power/tests/contract_init_host.cpp', []),
+            ('port_events_host', POWER / 'Sm8750Power/tests/port_events_host.cpp',
+             [str(POWER / 'Sm8750Power/PortEvents.c'), '-DSM8750_PORT_EVENTS_TEST']),
+        ):
+            out = tmp / name
+            subprocess.run([*cxx, '-std=c++20', *flags, *inc,
+                            str(src), *extra, '-o', str(out)], check=True)
+            subprocess.run([str(out)], check=True, timeout=60)
+
+    print('PASS test_erhai_battery.py: structural checks + ErhaiBattery replay + 6 upstream SM8750 power suites')
 
 
 if __name__ == '__main__':

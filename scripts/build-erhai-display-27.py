@@ -610,6 +610,7 @@ extern "C" __attribute__((weak)) int boot_progress_pulse_anchor(uintptr_t,uint64
         sources = [*(adsp/n for n in ('Sm8750Adsp.cpp', 'Sm8750AdspFirmware.c', 'QcomGlink.c',
                     'QcomQmp.c', 'QcomRpmh.c', 'QcomSmem.c', 'QcomSmp2p.c', 'Sm8750Qrtr.c',
                     'QcomQrtr.c', 'QrtrPorts.c')), common/'fat/FatVolume.c', common/'mdt/QcomMdt.c',
+                   platform/'power/protocol/BatteryBattmgr.c',
                    *(audio/n for n in ('Aw88261.cpp', 'HardwareJobs.cpp', 'PcmDma.cpp', 'ErhaiAudio.cpp')),
                    *(reach/n for n in ('AudioSequence.c', 'Sm8750Gpr.c', 'Sm8750AudioReach.c',
                                        'Sm8750AudioDevice.cpp')), pkg/'ErhaiSpeakerBoot.cpp', pkg/'ErhaiBattery.cpp']
@@ -636,7 +637,7 @@ extern "C" __attribute__((weak)) int boot_progress_pulse_anchor(uintptr_t,uint64
                     extra=('-std=gnu++20', '-DERHAI_IPADOS27=1', '-mgeneral-regs-only', '-O2',
                            *pairing, *remote_flags, *(x for path in usb_dirs for x in ('-I', str(path)))))
         extra_objs.append(usb_obj)
-        print('Erhai battery: PMIC read-only. USB control:', 'paired' if pairing else 'disabled')
+        print('Erhai battery: PMIC OPLUS ChargeModel + UCSI Fixed-9V PD. USB control:', 'paired' if pairing else 'disabled')
 
         # Static WCN. Reuse FatVolume, the SPMI/DRV-2 locks and
         # native UFS reads. modem_a/image/peach is always tried first; only the
@@ -866,14 +867,16 @@ extern "C" __attribute__((weak)) int boot_progress_pulse_anchor(uintptr_t,uint64
     ]
     if touch_gpu:
         tracked_sources += ['kits/erhai/'+n for n in ('ErhaiSpeakerBoot.cpp', 'ErhaiBattery.cpp',
-                            'ErhaiBattery.h', 'ErhaiUsbControl.cpp', 'ErhaiUsbDma.h', 'ErhaiUsbProtocol.h',
-                            'ErhaiUsbSession.h', 'ErhaiUsbRemote.h', 'ErhaiUsbPreview.h', 'ErhaiUsbTouch.h')]
+                            'ErhaiBattery.h', 'ErhaiBoardConfig.h', 'ErhaiUsbControl.cpp', 'ErhaiUsbDma.h',
+                            'ErhaiUsbProtocol.h', 'ErhaiUsbSession.h', 'ErhaiUsbRemote.h', 'ErhaiUsbPreview.h',
+                            'ErhaiUsbTouch.h')]
         tracked_sources += ['Sm8750Platform/usb/Sm8750Dwc3/'+p.name
                             for p in sorted((platform/'usb/Sm8750Dwc3').glob('*.h'))]
         tracked_sources += ['Sm8750Platform/power/'+n for n in
-                            ('ErhaiChargeInput.h', 'ChargeFacts.h', 'ChargePump.h',
-                             'Sm8750Power/ChargeContract.h', 'protocol/BatteryBattmgr.h', 'protocol/BatteryText.h',
-                             'ErhaiPortContract.h', 'ErhaiBaseSupply.h', 'BatteryWire.h', 'ErhaiPdCheck.h', 'ErhaiBuck.h', 'ErhaiFixed.h')]
+                            ('BatteryWire.h', 'ChargeCell.h', 'ChargeEnvelope.h', 'ChargeFacts.h',
+                             'ChargeLevers.h', 'ChargeModel.h', 'ChargePump.h', 'ChargeSupply.h',
+                             'UsbcPan.h', 'Sm8750Power/ChargeContract.h',
+                             'protocol/BatteryBattmgr.h', 'protocol/BatteryText.h')]
         tracked_sources += ['Sm8750Platform/'+str(p.relative_to(platform)) for p in sources if p.is_relative_to(platform)]
     source_sha256 = {rel: sha(root / rel) for rel in tracked_sources if (root / rel).is_file()}
     (out / 'build-report.json').write_text(json.dumps({

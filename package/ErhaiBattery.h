@@ -9,6 +9,7 @@ void erhai_battery_start(Sm8750AdspChannel *channel);
 void erhai_battery_link(int up);
 void erhai_battery_receive(const uint8_t *bytes, uint32_t size);
 void erhai_battery_transport_lost(void);
+void erhai_battery_prepare_shutdown(void);
 int erhai_battery_snapshot(char *dst, unsigned bytes);
 int erhai_charge_snapshot(char *dst, unsigned bytes);
 int erhai_battery_external(void);

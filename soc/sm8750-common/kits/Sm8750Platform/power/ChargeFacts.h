@@ -10,15 +10,6 @@
 
 namespace erhaipower {
 struct Facts {
-#ifdef ERHAI_IPADOS27
-    // The paired CDC gadget and a VOOC PHY cannot own D+/D- together.
-    // A missing observer never counts as a detached data port or cool NTC.
-    struct {
-        bool boardMatched=false, dataReleased=false, thermalOk=false;
-        bool connectorsOk=false, adapterVerified=false;
-        uint32_t gaugeAgeMs=UINT32_MAX, connectorAgeMs=UINT32_MAX;
-    } guard;
-#endif
     struct {
         bool known = false;
         int mv = 0, ma = 0;          // cell voltage; current, charging positive
@@ -52,17 +43,6 @@ struct Facts {
     PumpStatus pump;                 // the charge pump session's last report
 };
 
-#ifdef ERHAI_IPADOS27
-inline bool qualifiedSupply(const Facts &f) {
-    const auto &g=f.guard;
-    return g.boardMatched && g.dataReleased && g.adapterVerified && g.thermalOk &&
-           g.connectorsOk && g.gaugeAgeMs<=1000 && g.connectorAgeMs<=3000 &&
-           f.battery.known && f.battery.qualified && f.usb.known && f.usb.online &&
-           f.port.known && f.port.connected && f.port.sink &&
-           f.usb.adapterType!=1 && f.usb.adapterType!=3;
-}
-#endif
-
 struct Source {
     bool online = false, computerPort = false, portKnown = false, pd = false;
     bool listed = false;             // a source list starting with vSafe5V is known
@@ -81,12 +61,7 @@ struct Source {
 // lowest cell voltage plus 100 mV (2 * 3300 + 100) up to 9.9 V, the top of
 // the 2:1 walk (erhai_pps.c pps_source_limit, pps_cp_max_volt_mv). Of those,
 // the one with the most current; the pumps take 5 A at most.
-constexpr uint32_t ppsLowMv = 6700, ppsHighMv = 9900;
-#ifdef ERHAI_IPADOS27
-constexpr uint32_t ppsPumpsMa = 3000;
-#else
-constexpr uint32_t ppsPumpsMa = 5000;
-#endif
+constexpr uint32_t ppsLowMv = 6700, ppsHighMv = 9900, ppsPumpsMa = 5000;
 
 inline bool fixedPdo(uint32_t pdo, uint32_t mv) {
     return !(pdo >> 30) && ((pdo >> 10) & 1023u) * 50u == mv && (pdo & 1023u);

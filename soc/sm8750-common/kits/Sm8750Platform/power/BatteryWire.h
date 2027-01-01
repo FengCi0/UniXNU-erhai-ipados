@@ -47,5 +47,8 @@ static inline unsigned erhai_source_pdos(const uint8_t *bytes, unsigned len, uin
     uint32_t first = pbat_le32(bytes + 20);
     if ((first >> 30) || ((first >> 10) & 1023) != 100 || !(first & 1023)) return 0;
     for (unsigned i = 0; i < count; i++) out[i] = pbat_le32(bytes + 20 + 4*i);
+    /* OPD2413 firmware may report the full 512-byte buffer size with zero padding after the real PDOs. */
+    while (count > 0 && out[count - 1] == 0) --count;
+    for (unsigned i = 0; i < count; i++) if (!out[i]) return 0;
     return count;
 }

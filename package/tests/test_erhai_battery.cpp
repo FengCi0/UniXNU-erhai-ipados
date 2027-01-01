@@ -1,18 +1,20 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Compile the production callbacks and poller with in-memory transport and
-// registry objects. All replies are synthetic. No platform or firmware access.
+// Host end-to-end replay test for ErhaiBattery.cpp + BatteryBattmgr.c +
+// ChargeModel + UCSI 1.1 + OPLUS READ_PDOS + USBC_PAN on synthetic OPD2413
+// PMIC GLINK traffic. Zero hardware or firmware access.
 #include <cassert>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <map>
 #include <string>
-#include "PowerSourceMap.h"
+#include <vector>
 
 #define ERHAI_BATTERY_HOST 1
 #define OSDeclareDefaultStructors(t)
 #define OSDefineMetaClassAndStructors(t, s)
 #define OSTypeAlloc(t) new t()
-#define OSSafeReleaseNULL(p) do { if (p) (p)->release(); (p)=nullptr; } while (0)
+#define OSSafeReleaseNULL(p) do { if (p) (p)->release(); (p) = nullptr; } while (0)
 
 struct OSSymbol {
     const char *name;
@@ -21,417 +23,793 @@ struct OSSymbol {
 };
 struct OSNumber {
     uint64_t raw;
-    static OSNumber *withNumber(uint64_t n,unsigned bits) {
-        assert(bits==32); return new OSNumber{n};
+    static OSNumber *withNumber(uint64_t n, unsigned bits) {
+        assert(bits == 32);
+        return new OSNumber{n};
     }
     void release() const { delete this; }
 };
 struct OSBoolean { bool value; };
-static OSBoolean yes{true},no{false};
-static auto *const kOSBooleanTrue=&yes;
-static auto *const kOSBooleanFalse=&no;
+static OSBoolean gYes{true}, gNo{false};
+static auto *const kOSBooleanTrue = &gYes;
+static auto *const kOSBooleanFalse = &gNo;
+
 struct IOService {
     static IOService *getPlatform() { static IOService platform; return &platform; }
 };
 struct IOPMPowerSource : IOService {
-    bool registered=false;
-    int updates=0;
-    std::map<std::string,int32_t> numbers;
-    std::map<std::string,bool> flags;
+    bool registered = false;
+    int updates = 0;
+    std::map<std::string, int32_t> numbers;
+    std::map<std::string, bool> flags;
     bool init() { return true; }
-    bool attach(IOService *s) { return s==getPlatform(); }
-    void setPSProperty(const OSSymbol *key,OSNumber *v) { numbers[key->name]=int32_t(v->raw); }
-    void setPSProperty(const OSSymbol *key,OSBoolean *v) {
-        assert(v==kOSBooleanTrue || v==kOSBooleanFalse);
-        flags[key->name]=v->value;
+    bool attach(IOService *s) { return s == getPlatform(); }
+    void setPSProperty(const OSSymbol *key, OSNumber *v) { numbers[key->name] = int32_t(v->raw); }
+    void setPSProperty(const OSSymbol *key, OSBoolean *v) {
+        assert(v == kOSBooleanTrue || v == kOSBooleanFalse);
+        flags[key->name] = v->value;
     }
-    void setBatteryInstalled(bool b) { flags["BatteryInstalled"]=b; }
-    void setIsCharging(bool b) { flags["IsCharging"]=b; }
-    void setExternalConnected(bool b) { flags["ExternalConnected"]=b; }
-    void setExternalChargeCapable(bool b) { flags["ExternalChargeCapable"]=b; }
-    void setAtWarnLevel(bool b) { flags["AtWarnLevel"]=b; }
-    void setAtCriticalLevel(bool b) { flags["AtCriticalLevel"]=b; }
-    void setTimeRemaining(int n) { numbers["TimeRemaining"]=n; }
-    void setCurrentCapacity(unsigned n) { numbers["CurrentCapacity"]=int(n); }
-    void setMaxCapacity(unsigned n) { numbers["MaxCapacity"]=int(n); }
-    void setVoltage(unsigned n) { numbers["Voltage"]=int(n); }
-    void setAmperage(int n) { numbers["Amperage"]=n; }
+    void setBatteryInstalled(bool b) { flags["BatteryInstalled"] = b; }
+    void setIsCharging(bool b) { flags["IsCharging"] = b; }
+    void setExternalConnected(bool b) { flags["ExternalConnected"] = b; }
+    void setExternalChargeCapable(bool b) { flags["ExternalChargeCapable"] = b; }
+    void setAtWarnLevel(bool b) { flags["AtWarnLevel"] = b; }
+    void setAtCriticalLevel(bool b) { flags["AtCriticalLevel"] = b; }
+    void setTimeRemaining(int n) { numbers["TimeRemaining"] = n; }
+    void setCurrentCapacity(unsigned n) { numbers["CurrentCapacity"] = int(n); }
+    void setMaxCapacity(unsigned n) { numbers["MaxCapacity"] = int(n); }
+    void setVoltage(unsigned n) { numbers["Voltage"] = int(n); }
+    void setAmperage(int n) { numbers["Amperage"] = n; }
     void updateStatus() { ++updates; }
     void registerService() {
-        assert(!registered && updates==1 && flags.at("BatteryInstalled"));
-        assert(numbers.at("MaxCapacity")==100 && numbers.at("CurrentCapacity")<=100);
-        registered=true;
+        assert(!registered && updates == 1 && flags.at("BatteryInstalled"));
+        assert(numbers.at("MaxCapacity") == 100 && numbers.at("CurrentCapacity") <= 100);
+        registered = true;
     }
-    virtual ~IOPMPowerSource()=default;
+    virtual ~IOPMPowerSource() = default;
     void release() { delete this; }
 };
+
 #include "ErhaiBattery.cpp"
 
 using namespace erhai_battery;
+
 struct Sm8750AdspChannel {};
-static Sm8750AdspChannel pmic;
-static uint8_t request[24];
-static int sendError;
-static unsigned sends;
-static uint64_t clockMs;
-#if defined(ERHAI_BASE5V_TRIAL)
-static int usbIdle;
-static int (*controlFrame)(const uint8_t *,unsigned);
-extern "C" int erhai_usb_charge_idle(void) {return int(usbIdle);}
-extern "C" uint64_t sm8750_adsp_now_ms(void) {return clockMs;}
-extern "C" {volatile int32_t sm8750_thermal_state=0;}
-static Sm8750AdspHealth trialHealth;
-static int deferral;
-static void (*beforeDispatch)();
-extern "C" void sm8750_adsp_health(Sm8750AdspHealth *h) {*h=trialHealth;}
-static int publishOnce(Sm8750AdspChannel *channel,const void *data,unsigned n) {
-    assert(channel==&pmic && usbIdle && controlFrame);
-    return controlFrame(static_cast<const uint8_t *>(data),n);
-}
-extern "C" void sm8750_adsp_wake(void) {
-    if (beforeDispatch) beforeDispatch();
-    if (deferral==1) clockMs+=41;
-    if (deferral==2) ++usbIdle;
-    if (deferral==3) ++trialHealth.link_generation;
-    if (deferral==4) sm8750_thermal_state=2;
-    if (deferral==5) events.push(0x57);
-    if (deferral!=6) erhai_battery_control_pump(publishOnce);
-}
-#endif
-extern "C" int sm8750_thermal_connector(const char *name,int32_t *mc,uint64_t *at) {
-    assert(!strcmp(name,"battery-connector") || !strcmp(name,"usb-connector"));
-    *mc=!strcmp(name,"usb-connector")?35000:33000;
-    *at=clockMs-25;
-    return 0;
-}
-constexpr unsigned baseCount=19;
+static Sm8750AdspChannel gPmic;
 
-extern "C" int sm8750_adsp_send(Sm8750AdspChannel *ch,const void *data,uint32_t n) {
-    assert(ch==&pmic && n==24);
-    memcpy(request,data,n);
-    assert(pbat_le32(request)==PBM_OWNER && pbat_le32(request+4)==PBM_TYPE_REQUEST);
-    assert(pbat_le32(request+8)==PBM_OP_BATTERY_GET || pbat_le32(request+8)==PBM_OP_USB_GET);
-    assert(!pbat_le32(request+12) && !pbat_le32(request+20));
-    ++sends;
-    return sendError;
-}
+struct SetRecord {
+    uint32_t opcode, property, value;
+};
 
-struct Fixture {
-    Sm8750AdspHealth health{};
-    PbmState b{};
-    Reader reader{};
-    uint64_t now=25;
-    Fixture() {
-        linkUp=lost=sequence=sends=0; inbox={}; published={}; sendError=0;events={};
-#if defined(ERHAI_BASE5V_TRIAL)
-        usbIdle=false;controlFrame=nullptr;sm8750_thermal_state=0;
-        responses={};routeEvents={};dispatch={};deferral=0;beforeDispatch=nullptr;
-#endif
-        health.version=SM8750_ADSP_HEALTH_VERSION;
-        health.dsp_up=health.charger_generation=1;
-        health.charger_pd=pdUp;
-        reader.channel=&pmic;
-        erhai_battery_init(&b);
-        for (auto field : fields) if(field.index<PbmFields) b.valid|=pagani_bm_bit(field.index);
-        auto *v=b.value;
-        v[PbmPresent]=v[PbmUsbOnline]=v[PbmStatus]=1;
-        v[PbmCapacity]=8250; v[PbmVoltage]=3911000; v[PbmCurrent]=-1567000;
-        v[PbmTemperature]=3149; v[PbmChargeCounter]=9900000;
-        v[PbmFull]=12000000; v[PbmDesign]=12140000;
-        v[PbmHealth]=1; v[PbmProbe13]=2; v[PbmChargeEnable]=1;
-        v[PbmUsbVoltage]=5123456; v[PbmUsbCurrent]=460011;
-        v[PbmUsbCurrentMax]=500000; v[PbmUsbInputLimit]=-1;
-        v[PbmUsbAdapter]=1; v[PbmUsbRealType]=1;
-        erhai_battery_link(1);
+struct Opd2413Sim {
+    uint64_t now = 1000;
+    int32_t usbConnMc = 34000;
+    int32_t battConnMc = 32000;
+    int32_t usbConnErr = 0;
+    int32_t battConnErr = 0;
+    int sendError = 0;
+
+    // Simulated OPLUS ADSP battery & USB property tables.
+    int32_t batt[128] = {};
+    int32_t usb[128] = {};
+    bool battInvalid[128] = {};
+    bool usbInvalid[128] = {};
+    uint32_t setResult = 0;
+    bool dropSetNotify = false;
+    bool dropUcsi = false;
+    bool layoutObservedOplus = false;
+
+    // Simulated UCSI 1.1 PPM (exact OPD2413 bmOptionalFeatures = 0).
+    enum class SourceKind { None, MacBook, OnePlus100W } source = SourceKind::MacBook;
+    bool ucsiResetDone = false;
+    uint64_t ucsiLastCmd = 0;
+    uint32_t ucsiCci = 0;
+    uint8_t ucsiMsgIn[16] = {};
+    uint32_t ucsiRdo = 0;
+    unsigned statusCalls = 0;
+    bool simulateStall = false;
+
+    // Exact OnePlus VCBAUACH 100 W PDO list captured on OPD2413 Rounds 09/10/11.
+    static constexpr uint32_t kOnePlusPdos[6] = {
+        0x0a01912cu, // Fixed 5 V / 3.0 A (USB comm bit 26 = 0)
+        0x0002d12cu, // Fixed 9 V / 3.0 A
+        0x0003c12cu, // Fixed 12 V / 3.0 A
+        0x0004b12cu, // Fixed 15 V / 3.0 A
+        0x00064145u, // Fixed 20 V / 3.25 A
+        0xc1a4213cu, // PPS APDO 3.3..21 V / 3.0 A
+    };
+
+    // Counters and captured writes.
+    unsigned totalSends = 0;
+    unsigned panEnables = 0;
+    unsigned panAcks = 0;
+    unsigned setNotifySends = 0;
+    unsigned readPdosSends = 0;
+    std::vector<SetRecord> sets;
+
+    Opd2413Sim() {
+        batt[0] = 2;          // status: discharging
+        batt[1] = 1;          // health: good
+        batt[2] = 1;          // present
+        batt[3] = 1;          // charge type
+        batt[4] = 7420;       // 74.20 %
+        batt[7] = 3980000;    // 3.98 V
+        batt[9] = 1447000;    // discharging 1447 mA (discharge positive)
+        batt[10] = 3000000;   // FCC 3.0 A
+        batt[11] = 6000000;   // FCC max 6.0 A
+        batt[12] = 3150;      // OPLUS temp: 31.50 C (Probe 12)
+        batt[13] = 2;         // OPLUS tech: Li-ion (Probe 13)
+        batt[14] = 8900000;   // charge counter 8900 mAh
+        batt[15] = 42;        // cycles
+        batt[16] = 12140000;  // design 12140 mAh
+        batt[17] = 12000000;  // full 12000 mAh
+        batt[19] = 3600;      // ttf
+        batt[20] = 14400;     // tte
+        batt[24] = 1;         // BATT_CHG_EN
+        batt[30] = 1;         // OPLUS gauge auth
+        batt[40] = 1;         // OPLUS gauge hmac
+        setMacBook();
     }
-    ~Fixture() { OSSafeReleaseNULL(reader.service); }
-    unsigned step(unsigned elapsed=20) {
-        clockMs=now+=elapsed;
-#if defined(ERHAI_BASE5V_TRIAL)
-        trialHealth=health;
-#endif
-        const auto wait=reader.step(now,health);
-        record(reader.report);
-        return wait;
+
+    void setUnplugged() {
+        source = SourceKind::None;
+        statusCalls = 0;
+        ucsiRdo = 0;
+        usb[0] = 0;          // online
+        usb[1] = 0;          // vbus
+        usb[3] = 0;          // ibus
+        usb[4] = 0;          // current max
+        usb[5] = 0;          // icl
+        usb[6] = 0;          // type
+        usb[7] = 0;          // adapter
+        usb[11] = 0;         // real type
+        usb[21] = 0;         // cid
+        batt[0] = 2;
+        batt[9] = 2100000;   // discharging 2.1 A
     }
-    void answer(uint32_t error=0) {
-        const auto field=fields[reader.cursor];
-        assert(pbat_le32(request+8)==field.opcode);
-        assert(field.property==(field.index<PbmFields?pagani_bm_property(&b,int(field.index)):erhai_input::prop(field.index)));
-        assert(pbat_le32(request+16)==field.property);
-        uint8_t packet[25]={};
-        auto data=packet+1;
-        memcpy(data,request,12);
-        pbat_put32(data+12,field.property);
-        pbat_put32(data+16,field.index<PbmFields?uint32_t(b.value[field.index]):unsigned(field.index==erhai_input::UsbIn));
-        pbat_put32(data+20,error);
-        erhai_battery_receive(data,24);
+
+    void setMacBook() {
+        source = SourceKind::MacBook;
+        statusCalls = 0;
+        ucsiRdo = 0;
+        usb[0] = 1;
+        usb[1] = 5123000;
+        usb[3] = 1440000;
+        usb[4] = 1500000;
+        usb[5] = 1500000;
+        usb[6] = 1;
+        usb[7] = 1;          // SDP (computer port)
+        usb[11] = 1;
+        usb[21] = 1;
+        batt[0] = 2;
+        batt[9] = 1447000;   // net discharging under 14 W load on 7.2 W USB
     }
-    void sweep(bool good=true) {
-        const unsigned before=sends,cycles=reader.report.cycles;
-        assert(step(5000)>0);
-        for (unsigned i=0;i<count && reader.waiting;i++) {
-            assert(reader.cursor>=i && reader.cursor<count && sends==before+i+1);
-            if (!cycles) assert(!reader.service);
-            answer();
-            assert(step()>0);
+
+    void setOnePlus100W() {
+        source = SourceKind::OnePlus100W;
+        statusCalls = 0;
+        ucsiRdo = 0x1304b12cu; // PDO #1: 5 V / 3 A initially
+        usb[0] = 1;
+        usb[1] = 5190000;      // 5.19 V initially
+        usb[3] = 991000;       // 991 mA initially (exact OPD2413 boot capture)
+        usb[4] = 3000000;
+        usb[5] = 2000000;
+        usb[6] = 4;
+        usb[7] = 2;            // DCP (exact OPD2413 USB_ADAP_TYPE = 2)
+        usb[11] = 8;           // PD_PPS (exact OPD2413 USB_REAL_TYPE = 8)
+        usb[21] = 1;
+        usb[36] = 3000;        // PPS grant 3 A (ignored since no pumps)
+        batt[0] = 1;
+        batt[9] = 1350000;     // still net discharging at 5 V
+    }
+
+    void pushPanNotify() {
+        uint8_t msg[16] = {};
+        pbat_put32(msg, USBC_PAN_OWNER);
+        pbat_put32(msg + 4, 2u);
+        pbat_put32(msg + 8, 0x16u);
+        msg[12] = 0;
+        erhai_battery_receive(msg, sizeof(msg));
+    }
+
+    void pushPbmNotify(uint32_t what) {
+        uint8_t msg[16] = {};
+        pbat_put32(msg, PBM_OWNER);
+        pbat_put32(msg + 4, PBM_TYPE_NOTIFY);
+        pbat_put32(msg + 8, PBM_OP_NOTIFY);
+        pbat_put32(msg + 12, what);
+        erhai_battery_receive(msg, sizeof(msg));
+    }
+
+    void checkSafetyAllowlist(uint32_t op, uint32_t prop) {
+        // Hard safety invariant: this iPadOS driver must NEVER send PPS pump or OTG boost writes.
+        if (op == PBM_OP_USB_SET) {
+            assert(prop != PbmPropOplusPpsVolt && prop != PbmPropOplusPpsCurr &&
+                   prop != PbmPropOplusPpsMosCtrl && prop != PbmPropOplusPpsCpModeInit &&
+                   prop != PbmPropOplusPpsEnable && prop != PbmPropOplusOtgApEnable &&
+                   prop != PbmPropOplusOtgSwitch && prop != PbmPropOplusOtgVbus &&
+                   prop != PbmPropOplusOtgCurrent);
         }
-        assert(!reader.waiting && reader.report.cycles==cycles+unsigned(good));
-        if (!good) return;
-        assert(reader.service && reader.service->registered);
-        const auto ref=erhaipower::mapPower(b,{}, {},now);
-        const auto &n=reader.service->numbers;
-        const auto &f=reader.service->flags;
-        assert(ref.valid && n.at("CurrentCapacity")==ref.percent && n.at("Voltage")==ref.voltageMv);
-        assert(n.at("Amperage")==ref.amperageMa && n.at("InstantAmperage")==ref.amperageMa);
-        assert(n.at("Temperature")==b.value[PbmTemperature]);
-        assert(n.at("AppleRawCurrentCapacity")==ref.rawMah && n.at("AppleRawMaxCapacity")==ref.fullMah);
-        assert(n.at("DesignCapacity")==ref.designMah && n.at("TimeRemaining")==65535);
-        assert(f.at("ExternalConnected")==ref.online && f.at("AppleRawExternalConnected")==ref.online);
-        assert(f.at("FullyCharged")==ref.full && f.at("IsCharging")==ref.charging);
-        assert(f.at("TelemetryValid") && f.at("BatteryInstalled"));
+        if (op == PBM_OP_BATTERY_SET) {
+            assert(prop != PbmPropOplusFastchgAllow);
+        }
+    }
+
+    void recomputeElectrical() {
+        if (source != SourceKind::OnePlus100W) return;
+        const bool suspended = (usb[5] == 0);
+        const bool chgOn = (batt[24] != 0);
+        if (suspended) {
+            usb[3] = 0;
+            batt[0] = 2;
+            batt[9] = 2800000;
+            return;
+        }
+        if (simulateStall) {
+            usb[3] = 0;
+            batt[0] = 2;
+            batt[9] = 3500000;
+            return;
+        }
+        const int32_t effIcl = (usb[5] == -1) ? 3000000 : usb[5];
+        if (usb[1] >= 8000000) {
+            usb[3] = effIcl < 3000000 ? effIcl : 3000000;
+            if (chgOn && usb[3] >= 1800000) {
+                batt[0] = 1;
+                batt[9] = -(usb[3] - 400000); // strong net charging!
+            } else {
+                batt[0] = chgOn ? 1 : 2;
+                batt[9] = 1200000;
+            }
+        } else {
+            usb[3] = effIcl < 991000 ? effIcl : 991000;
+            batt[0] = chgOn ? 1 : 2;
+            batt[9] = 1350000;
+        }
+    }
+
+    void handleUcsiWrite(const uint8_t *data, uint32_t len) {
+        assert(len == 64); // UCSI 1.1: 12 header + 48 buffer + 4 reserved
+        const uint64_t cmd = uint64_t(pbat_le32(data + 20)) | (uint64_t(pbat_le32(data + 24)) << 32);
+        ucsiLastCmd = cmd;
+        const uint8_t op = uint8_t(cmd & 0xffu);
+        memset(ucsiMsgIn, 0, sizeof(ucsiMsgIn));
+        if (op == 0x01u) { // PPM_RESET
+            ucsiResetDone = true;
+            ucsiCci = 1u << 27; // RESET_COMPLETE
+        } else if (op == 0x04u) { // ACK_CC_CI
+            ucsiCci = 1u << 29; // ACK_COMPLETE
+        } else if (op == 0x05u) { // SET_NOTIFICATION_ENABLE
+            ucsiCci = 1u << 31; // COMMAND_COMPLETE
+        } else if (op == 0x06u) { // GET_CAPABILITY
+            ucsiMsgIn[4] = 1; // bNumConnectors = 1
+            ucsiMsgIn[5] = 0; // bmOptionalFeatures = 0 (exact OPD2413!)
+            ucsiMsgIn[6] = 0;
+            ucsiCci = (1u << 31) | (16u << 8);
+        } else if (op == 0x12u) { // GET_CONNECTOR_STATUS
+            uint32_t flags = 0;
+            if (source == SourceKind::MacBook) {
+                flags = (1u << 19); // connected=1, sink=1 (bit 20=0), opmode=0 (non-PD)
+            } else if (source == SourceKind::OnePlus100W) {
+                // Exact OPD2413 Round 09/10/11 flags: 0x200b5a44 -> 0x200b0240!
+                const uint16_t low = (statusCalls++ % 2 == 0) ? 0x5a44u : 0x0240u;
+                flags = 0x200b0000u | low;
+            }
+            pbat_put32(ucsiMsgIn, flags);
+            pbat_put32(ucsiMsgIn + 4, ucsiRdo);
+            ucsiMsgIn[8] = 0;
+            ucsiCci = (1u << 31) | (9u << 8);
+        } else {
+            assert(false && "Unexpected UCSI command (GET_PDOS must not be sent when features=0)");
+        }
+        uint8_t ack[16] = {};
+        pbat_put32(ack, SM8750_CONTRACT_OWNER);
+        pbat_put32(ack + 4, 1u);
+        pbat_put32(ack + 8, SM8750_CONTRACT_WRITE);
+        pbat_put32(ack + 12, 0u);
+        erhai_battery_receive(ack, sizeof(ack));
+    }
+
+    void handleUcsiRead() {
+        uint8_t rsp[64] = {};
+        pbat_put32(rsp, SM8750_CONTRACT_OWNER);
+        pbat_put32(rsp + 4, 1u);
+        pbat_put32(rsp + 8, SM8750_CONTRACT_READ);
+        rsp[12] = 0x10; // UCSI 1.1 (0x0110)
+        rsp[13] = 0x01;
+        pbat_put32(rsp + 16, ucsiCci);
+        pbat_put32(rsp + 20, uint32_t(ucsiLastCmd));
+        pbat_put32(rsp + 24, uint32_t(ucsiLastCmd >> 32));
+        memcpy(rsp + 28, ucsiMsgIn, 16);
+        pbat_put32(rsp + 60, 0u);
+        erhai_battery_receive(rsp, sizeof(rsp));
+    }
+
+    int onSend(const void *raw, uint32_t len) {
+        if (sendError) return sendError;
+        ++totalSends;
+        const auto *data = static_cast<const uint8_t *>(raw);
+        assert(len >= 12);
+        const uint32_t owner = pbat_le32(data);
+        const uint32_t type = pbat_le32(data + 4);
+        const uint32_t op = pbat_le32(data + 8);
+
+        if (owner == USBC_PAN_OWNER) {
+            assert(len == 24 && type == 1u && op == 0x15u);
+            const uint32_t sub = pbat_le32(data + 12);
+            if (sub == 0x10u) ++panEnables;
+            else if (sub == 0x11u) ++panAcks;
+            else assert(false);
+            uint8_t ack[16] = {};
+            pbat_put32(ack, USBC_PAN_OWNER);
+            pbat_put32(ack + 4, 1u);
+            pbat_put32(ack + 8, 0x15u);
+            erhai_battery_receive(ack, sizeof(ack));
+            return 0;
+        }
+
+        if (owner == SM8750_CONTRACT_OWNER) {
+            if (dropUcsi) return 0;
+            if (op == SM8750_CONTRACT_READ) {
+                assert(len == 12);
+                handleUcsiRead();
+            } else if (op == SM8750_CONTRACT_WRITE) {
+                handleUcsiWrite(data, len);
+            } else {
+                assert(false);
+            }
+            return 0;
+        }
+
+        assert(owner == PBM_OWNER);
+        if (op == PBM_OP_SET_NOTIFY) {
+            assert(len == PBM_NOTIFY_REQUEST_BYTES && type == PBM_TYPE_NOTIFY);
+            ++setNotifySends;
+            if (!dropSetNotify) {
+                uint8_t ack[24] = {};
+                pbat_put32(ack, PBM_OWNER);
+                pbat_put32(ack + 4, PBM_TYPE_REQUEST);
+                pbat_put32(ack + 8, PBM_OP_SET_NOTIFY);
+                erhai_battery_receive(ack, sizeof(ack));
+            }
+            return 0;
+        }
+        if (op == ERHAI_READ_PDOS) {
+            assert(len == 16 && type == PBM_TYPE_REQUEST && pbat_le32(data + 12) == 512u);
+            ++readPdosSends;
+            uint8_t rsp[528] = {};
+            pbat_put32(rsp, PBM_OWNER);
+            pbat_put32(rsp + 4, PBM_TYPE_REQUEST);
+            pbat_put32(rsp + 8, ERHAI_READ_PDOS);
+            if (source == SourceKind::OnePlus100W) {
+                // Real OPD2413 firmware reports size=512 with 6 real PDOs + zero padding!
+                pbat_put32(rsp + 12, 3000u); // pps imax
+                pbat_put32(rsp + 16, 21000u); // pps vmax
+                for (unsigned i = 0; i < 6; ++i) pbat_put32(rsp + 20 + 4 * i, kOnePlusPdos[i]);
+                pbat_put32(rsp + 524, 512u);
+            } else {
+                pbat_put32(rsp + 524, 8u);
+            }
+            erhai_battery_receive(rsp, sizeof(rsp));
+            return 0;
+        }
+        assert(len == PBM_REQUEST_BYTES && type == PBM_TYPE_REQUEST);
+        const uint32_t prop = pbat_le32(data + 16);
+        const uint32_t val = pbat_le32(data + 20);
+        uint8_t rsp[24] = {};
+        pbat_put32(rsp, PBM_OWNER);
+        pbat_put32(rsp + 4, PBM_TYPE_REQUEST);
+        pbat_put32(rsp + 8, op);
+        pbat_put32(rsp + 12, prop);
+        if (op == PBM_OP_BATTERY_GET) {
+            assert(prop < 128);
+            if (prop == 13) layoutObservedOplus = true;
+            if (battInvalid[prop]) {
+                pbat_put32(rsp + 20, 5u);
+            } else {
+                pbat_put32(rsp + 16, uint32_t(batt[prop]));
+                pbat_put32(rsp + 20, 0u);
+            }
+        } else if (op == PBM_OP_USB_GET) {
+            assert(prop < 128);
+            if (usbInvalid[prop]) {
+                pbat_put32(rsp + 20, 5u);
+            } else {
+                pbat_put32(rsp + 16, uint32_t(usb[prop]));
+                pbat_put32(rsp + 20, 0u);
+            }
+        } else if (op == PBM_OP_BATTERY_SET || op == PBM_OP_USB_SET) {
+            assert(layoutObservedOplus && "No vendor write allowed before runtime OPLUS probe!");
+            checkSafetyAllowlist(op, prop);
+            sets.push_back({op, prop, val});
+            pbat_put32(rsp + 16, val);
+            pbat_put32(rsp + 20, setResult);
+            if (!setResult) {
+                if (op == PBM_OP_BATTERY_SET) {
+                    if (prop == PbmPropOplusChargeEnable) {
+                        batt[24] = int32_t(val);
+                        if (val == 1 && simulateStall) simulateStall = false;
+                    } else if (prop == PbmPropChargeControlLimit) {
+                        batt[10] = int32_t(val);
+                    } else if (prop == PbmPropOplusSetPdo && source == SourceKind::OnePlus100W) {
+                        if (val == 9000u) {
+                            usb[1] = 9020000;
+                            ucsiRdo = 0x2304b12cu; // PDO #2 (9 V / 3 A)
+                        } else if (val == 5000u) {
+                            usb[1] = 5150000;
+                            ucsiRdo = 0x1304b12cu; // PDO #1 (5 V / 3 A)
+                        }
+                    }
+                } else if (op == PBM_OP_USB_SET) {
+                    if (prop == PbmPropUsbInputLimit) {
+                        usb[5] = int32_t(val);
+                    }
+                }
+                recomputeElectrical();
+            }
+        } else {
+            assert(false);
+        }
+        erhai_battery_receive(rsp, sizeof(rsp));
+        return 0;
     }
 };
 
-static void normal() {
-    Fixture f;
-    erhai_battery_link(0);
-    assert(!f.step() && !sends);
-    Fixture g;
-    g.health.charger_pd=0;
-    assert(g.step() && !sends);
-    g.health.charger_pd=pdUp;
-    g.health.quiet=1;
-    assert(g.step() && !sends);
-    g.health.quiet=0;
-    g.sweep();
-    char row[512];
-    const int n=erhai_battery_snapshot(row,sizeof row);
-    assert(n>0 && size_t(n)==strlen(row));
-    assert(strstr(row,"stage=3 ready=1 pct=83 mv=3911 ma=1567 temp=3149 usb=1 charging=1 full=0 "));
-    assert(strstr(row,"status=1 capable=1 vbus_mv=5123 ibus_ma=460 in_mw=2356 max_ma=500 icl_ma=-2 adapter=1 real=1 enabled=1 health=1\n"));
-    assert(!erhai_battery_snapshot(nullptr,64));
-    for (int i=1;i<=n;i++) {
-        memset(row,'x',sizeof row);
-        assert(!erhai_battery_snapshot(row,unsigned(i)) && !row[0] && row[i]=='x');
+static Opd2413Sim *gSim = nullptr;
+
+extern "C" int sm8750_thermal_connector(const char *name, int32_t *mc, uint64_t *at) {
+    assert(gSim != nullptr);
+    assert(!strcmp(name, "usb-connector") || !strcmp(name, "battery-connector"));
+    if (!strcmp(name, "usb-connector")) {
+        if (gSim->usbConnErr) return gSim->usbConnErr;
+        *mc = gSim->usbConnMc;
+    } else {
+        if (gSim->battConnErr) return gSim->battConnErr;
+        *mc = gSim->battConnMc;
     }
-    g.b.value[PbmCurrent]=854000;
-    g.b.value[PbmStatus]=2;
-    g.b.value[PbmUsbOnline]=0;
-    g.b.value[PbmCapacity]=200;
-    g.sweep();
-    assert(g.reader.service->flags.at("AtCriticalLevel") && g.reader.service->flags.at("AtWarnLevel"));
-    assert(g.reader.report.input.mw==-1 && g.reader.report.input.maximum==-1 &&
-           !g.reader.service->flags.at("ExternalChargeCapable"));
-    g.b.value[PbmUsbOnline]=1;
-    g.b.value[PbmCapacity]=10000;
-    g.b.value[PbmStatus]=4;
-    g.sweep();
-    assert(g.reader.service->updates==3 && !g.reader.service->flags.at("IsCharging"));
-    puts("PASS OPLUS GET packets, single PMIC owner, signed current, capacity, temperature and powerd booleans");
+    *at = gSim->now - 50;
+    return 0;
 }
 
-static void power() {
-    Fixture f;
-    auto *v=f.b.value;
-    v[PbmStatus]=2; v[PbmCurrent]=1447000;
-    f.sweep();
-    const auto &p=f.reader.report.input;
-    const auto &flags=f.reader.service->flags;
-    assert(p.mw==2356 && p.capable && flags.at("ExternalChargeCapable"));
-    assert(!flags.at("IsCharging") && f.reader.report.ma==-1447);
-    v[PbmUsbCurrent]=v[PbmUsbInputLimit]=v[PbmUsbCurrentMax]=0;
-    f.sweep();
-    assert(p.mw==0 && p.limit==0 && !p.capable && erhai_battery_external()==1);
-    v[PbmUsbVoltage]=11000000;v[PbmUsbCurrent]=6100000;v[PbmUsbCurrentMax]=6100000;
-    v[PbmStatus]=1;v[PbmCurrent]=-5000000;
-    f.sweep();
-    assert(p.mw==67100 && flags.at("IsCharging"));
-    v[PbmUsbVoltage]=22000001;v[PbmUsbCurrent]=INT32_MIN;
-    v[PbmUsbInputLimit]=INT32_MAX;v[PbmUsbAdapter]=256;
-    f.sweep();
-    assert(p.mw==-1 && p.ibus==-1 && p.limit==-1 && p.adapter==-1);
-    assert(p.maximum==6100 && p.capable);
-    v[PbmProbe13]=3100;
-    const auto before=sends;
-    f.sweep();
-    assert(sends==before+baseCount-1 && p.enabled==-1);
-    puts("PASS USB source capability, measured input, discharge, release, offline and OPLUS probe");
+extern "C" int sm8750_adsp_send(Sm8750AdspChannel *ch, const void *data, uint32_t n) {
+    assert(ch == &gPmic && gSim != nullptr);
+    return gSim->onSend(data, n);
 }
 
-static void chargerHandoff() {
-    Fixture f;
-    auto *v=f.b.value;
-    assert(!erhai_battery_data_allowed());
-    auto check=[](bool powered,bool data) {
-        assert(erhai_battery_external()==int(powered));
-        assert(erhai_battery_data_allowed()==int(data));
-    };
-    // OPD2413 readback: computer -> unplug -> dedicated charger. The
-    // charger reported "charging" even during sustained net discharge.
-    v[PbmStatus]=2;v[PbmCurrent]=141000;v[PbmUsbVoltage]=4850000;
-    v[PbmUsbCurrent]=1437000; v[PbmUsbInputLimit]=1500000;
-    f.sweep();check(true,true);
-    v[PbmUsbOnline]=0;
-    f.sweep();check(false,false);
-    v[PbmUsbOnline]=1;v[PbmUsbAdapter]=2;v[PbmUsbRealType]=8;
-    v[PbmStatus]=1;v[PbmCurrent]=1347000;v[PbmUsbVoltage]=5003000;
-    v[PbmUsbCurrent]=941000;v[PbmUsbInputLimit]=2000000;v[PbmUsbCurrentMax]=3000000;
-    f.sweep();check(true,false);
-    assert(f.reader.report.input.mw==4707 && !f.reader.report.charging);
-    v[PbmUsbCurrent]=0;v[PbmCurrent]=4261000;v[PbmUsbVoltage]=5190000;
-    f.sweep();check(true,false);
-    assert(!f.reader.report.charging && f.reader.report.input.mw==0);
-    for (int type:{-1,0,9,0x80,0x81,0x82}) {
-        v[PbmUsbAdapter]=type;
-        f.sweep();check(true,false);
-    }
-    for (int type:{1,3,17}) {
-        v[PbmUsbAdapter]=type;
-        f.sweep();check(true,true);
-        v[PbmUsbAdapter]=2;
-        f.sweep();check(true,false);
-    }
-    v[PbmUsbOnline]=0;
-    f.sweep();check(false,false);
-    v[PbmUsbAdapter]=0;v[PbmUsbOnline]=1;
-    f.sweep();check(true,true);
-    erhai_battery_transport_lost();
-    assert(!erhai_battery_data_allowed());
-    puts("PASS Mac to DCP to Mac, online independent of data session, uncertain source and transport loss");
-}
+struct Harness {
+    Opd2413Sim sim;
+    Sm8750AdspHealth health{};
+    Reader reader{};
 
-static void partial() {
-    for (unsigned mode=0;mode<4;mode++) {
-        Fixture f;
-        f.sweep();
-        assert(f.step(5000));
-        while (fields[f.reader.cursor].index!=PbmUsbCurrent) { f.answer();assert(f.step()); }
-        const auto i=f.reader.cursor;
-        uint8_t stale[24]={};
-        memcpy(stale,request,12);pbat_put32(stale+12,3);pbat_put32(stale+16,9000000);
-        if (mode==0) { f.answer(5);assert(f.step()); }
-        if (mode==1) assert(f.step(1000));
-        if (mode==2) { f.answer();assert(f.step(1000)); }
-        if (mode==3) {
-            inbox.arm(Mailbox::Writing);
-            assert(f.step(1000) && f.reader.cursor==i);
-            inbox.arm(Mailbox::Ready);
-            assert(f.step());
+    explicit Harness(bool enableControl = true, uint32_t maxInputUA = kDefaultMaxInputUA) {
+        gSim = &sim;
+        inbox.clear();
+        published = {};
+        __atomic_store_n(&linkUp, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&lost, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&linkEpoch, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&stopRequested, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&shutdownSafe, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&sequence, 0u, __ATOMIC_RELEASE);
+        health.version = SM8750_ADSP_HEALTH_VERSION;
+        health.dsp_up = 1;
+        health.link_generation = 1;
+        health.charger_generation = 1;
+        health.charger_pd = kPdUp;
+        reader.init(&gPmic, enableControl, maxInputUA);
+        erhai_battery_link(1);
+    }
+
+    ~Harness() {
+        OSSafeReleaseNULL(reader.service);
+        gSim = nullptr;
+    }
+
+    unsigned tick(uint64_t dt = 20) {
+        sim.now += dt;
+        const unsigned wait = reader.step(sim.now, health);
+        record(reader.report);
+        return wait;
+    }
+
+    void runMs(uint64_t durationMs, uint64_t dt = 20) {
+        const uint64_t end = sim.now + durationMs;
+        while (sim.now < end) {
+            const unsigned w = tick(dt);
+            if (!w) break;
         }
-        assert(f.reader.cursor==i+1);
-        erhai_battery_receive(stale,24);
-        assert(!inbox.ready());
-        while (f.reader.waiting) { f.answer(); assert(f.step()); }
-        const auto &p=f.reader.report.input;
-        assert(f.reader.report.stage==3 && erhai_battery_external()==1 && p.ibus==-1 && p.mw==-1);
-        assert(p.vbus==5123 && p.maximum==500 && f.reader.report.timeout==unsigned(mode!=0));
-        auto before=sends;
-        f.sweep();
-        assert(sends==before+baseCount-unsigned(mode!=0));
-        assert(p.ibus==(mode?-1:460));
     }
-    puts("PASS optional error, timed out field quarantine, concurrent writer, late reply and USB continuity");
+
+    bool hasSet(uint32_t op, uint32_t prop, uint32_t val) const {
+        for (const auto &s : sim.sets)
+            if (s.opcode == op && s.property == prop && s.value == val) return true;
+        return false;
+    }
+
+    int findSet(uint32_t op, uint32_t prop, uint32_t val, size_t start = 0) const {
+        for (size_t i = start; i < sim.sets.size(); ++i)
+            if (sim.sets[i].opcode == op && sim.sets[i].property == prop && sim.sets[i].value == val)
+                return int(i);
+        return -1;
+    }
+};
+
+static void testOplusReadPdosTrimming() {
+    uint8_t msg[528] = {};
+    uint32_t out[7] = {};
+    pbat_put32(msg, PBM_OWNER);
+    pbat_put32(msg + 4, PBM_TYPE_REQUEST);
+    pbat_put32(msg + 8, ERHAI_READ_PDOS);
+    for (unsigned i = 0; i < 6; ++i) pbat_put32(msg + 20 + 4 * i, Opd2413Sim::kOnePlusPdos[i]);
+    pbat_put32(msg + 524, 512u); // exact OPD2413 zero-padded 512-byte buffer size
+    assert(erhai_source_pdos(msg, sizeof(msg), out) == 6);
+    for (unsigned i = 0; i < 6; ++i) assert(out[i] == Opd2413Sim::kOnePlusPdos[i]);
+    // Interior zero hole must still be rejected.
+    pbat_put32(msg + 28, 0u);
+    assert(erhai_source_pdos(msg, sizeof(msg), out) == 0);
+    puts("PASS OPD2413 512-byte zero-padded ERHAI_READ_PDOS trimming & hole rejection");
 }
 
-static void rejects() {
-    Fixture g;
-    g.step();
-    uint8_t bad[32]={};
-    erhai_battery_receive(nullptr,24);
-    for (unsigned i=0;i<32;i++) erhai_battery_receive(bad,i);
-    for (unsigned off : {0u,4u,8u,12u}) {
-        memcpy(bad,request,12); pbat_put32(bad+12,2);
-        pbat_put32(bad+off,~0u); erhai_battery_receive(bad,24);
+static void testMacBookBootAndDataPreserve() {
+    Harness h;
+    h.runMs(8000, 25);
+
+    assert(h.sim.panEnables == 1);
+    assert(h.sim.setNotifySends == 1);
+    assert(h.reader.battery.enabled == 1);
+    assert(h.reader.battery.layout == PbmLayoutOplus && !h.reader.battery.layout_assumed);
+    assert(h.reader.service && h.reader.service->registered);
+    assert(h.reader.report.stage == 3 && h.reader.report.error == 0);
+    assert(erhai_battery_external() == 1);
+    assert(erhai_battery_data_allowed() == 1);
+    assert(h.reader.service->flags.at("ExternalConnected"));
+    assert(h.reader.service->flags.at("ExternalChargeCapable"));
+    assert(!h.reader.service->flags.at("IsCharging")); // net discharging on MacBook 5 V
+
+    // ChargeCell initialized cleanly on OPLUS firmware; AICL rerun on non-PD MacBook;
+    // zero 9 V PDO or ICL overrides on MacBook USB-C.
+    assert(h.hasSet(PBM_OP_BATTERY_SET, PbmPropFloatVoltage, 4490));
+    assert(h.hasSet(PBM_OP_BATTERY_SET, PbmPropOplusSetFull, 0));
+    assert(h.hasSet(PBM_OP_BATTERY_SET, PbmPropOplusChargeEnable, 1));
+    assert(h.hasSet(PBM_OP_USB_SET, PbmPropOplusRerunAicl, 0));
+    assert(!h.hasSet(PBM_OP_BATTERY_SET, PbmPropOplusSetPdo, 9000));
+    assert(h.reader.report.path == uint8_t(erhaipower::Supply::Base));
+    assert(h.reader.report.ucsiInit == 1 && h.reader.report.ucsiStatus == 1 && h.reader.report.ucsiPd == 0);
+
+    // Verify [battery], [charge], [ucsi] snapshot formatting & truncation bounds.
+    char buf[1024];
+    const int nb = erhai_battery_snapshot(buf, sizeof(buf));
+    assert(nb > 0 && size_t(nb) == strlen(buf));
+    assert(strstr(buf, "[battery] stage=3 ready=1 pct=74 mv=3980 ma=-1447 temp=3150 usb=1 charging=0 full=0 "));
+    assert(strstr(buf, "vbus_mv=5123 ibus_ma=1440 in_mw=7377 max_ma=1500 icl_ma=1500 adapter=1 real=1 enabled=1 health=1\n"));
+    for (int i = 1; i <= nb; ++i) {
+        memset(buf, 'z', sizeof(buf));
+        assert(!erhai_battery_snapshot(buf, unsigned(i)) && buf[0] == 0 && buf[i] == 'z');
     }
-    for (auto op : {PBM_OP_USB_GET,PBM_OP_BATTERY_SET,PBM_OP_USB_SET,PBM_OP_SET_NOTIFY,PBM_OP_NOTIFY}) {
-        memcpy(bad,request,12);pbat_put32(bad+8,op);erhai_battery_receive(bad,24);
+    const int nc = erhai_charge_snapshot(buf, sizeof(buf));
+    assert(nc > 0 && size_t(nc) == strlen(buf));
+    assert(strstr(buf, "[charge] ctrl=1 stop=0 hot=0 data_off=0 layout=1 notify=1 "));
+    assert(strstr(buf, "[ucsi] init=1 valid=0 status=1 conn=1 sink=1 pd=0 "));
+    for (int i = 1; i <= nc; ++i) {
+        memset(buf, 'z', sizeof(buf));
+        assert(!erhai_charge_snapshot(buf, unsigned(i)) && buf[0] == 0 && buf[i] == 'z');
     }
-    assert(!inbox.ready() && sends==1);
-    g.answer(5);
-    g.answer();
-    assert(g.step() && g.reader.report.error==5 && !g.reader.service);
-    g.sweep();
-    g.step(5000);
-    assert(g.step(1000) && g.reader.expired && g.reader.report.timeout==1);
-    assert(!g.reader.service->flags.at("BatteryInstalled") && !g.reader.service->flags.at("TelemetryValid"));
-    const auto sent=sends;
-    g.step(20000);
-    assert(sends==sent);
-    g.answer();
-    assert(g.step() && !g.reader.waiting && g.reader.report.cycles==1);
-    g.sweep();
-    sendError=-1;
-    assert(g.step(5000) && !g.reader.waiting && g.reader.report.error==-1);
-    puts("PASS malformed, unrelated, duplicate, DSP-error and late replies, timeout drain, queue backpressure");
+    puts("PASS MacBook USB-C boot: OPLUS probe, USBC_PAN, ChargeCell, data preserved, snapshots");
 }
 
-static void eventAndDrop() {
-    Fixture f;
-    f.sweep();
-    assert(sends==baseCount && f.reader.due==f.now+5000);
-    uint8_t notif[16]={};
-    pbat_put32(notif,PBM_OWNER);pbat_put32(notif+4,PBM_TYPE_NOTIFY);
-    pbat_put32(notif+8,PBM_OP_NOTIFY);pbat_put32(notif+12,0x57);
-    erhai_battery_receive(notif,16);
-    auto *v=f.b.value;
-    v[PbmUsbAdapter]=2;v[PbmUsbRealType]=8;
-    v[PbmStatus]=1;v[PbmCurrent]=1347000;v[PbmUsbVoltage]=5003000;
-    v[PbmUsbCurrent]=941000;v[PbmUsbInputLimit]=2000000;v[PbmUsbCurrentMax]=3000000;
-    assert(f.step(500) && f.reader.waiting);
-    for(unsigned k=0;k<count;++k){ f.answer();assert(f.step()); }
-    assert(sends==baseCount+count && f.reader.due==f.now+240);
-    assert(f.reader.report.input.mw==4707 && f.reader.report.observation.usbMc==35000);
-    v[PbmUsbCurrent]=0;v[PbmUsbVoltage]=5190000;v[PbmCurrent]=4261000;
-    f.sweep();
-    f.sweep();
-    assert(f.reader.report.losses==1 && !f.reader.report.recoveries);
-    assert(f.reader.report.observation.blocked & erhai_input::Adapter);
-    assert(!erhai_battery_data_allowed());
-    char row[1024];
-    int n=erhai_charge_snapshot(row,sizeof row);
-    assert(n>0 && strstr(row,"events=1 kind=87 ") && strstr(row,"loss=1 back=0"));
-    assert(!erhai_charge_snapshot(row,unsigned(n)) && !row[0]);
-    v[PbmUsbCurrent]=991000;
-    f.sweep();
-    assert(f.reader.report.recoveries==1 && !f.reader.report.charging);
-    assert(f.step(240));
-    erhai_battery_receive(notif,16);
-    assert(!inbox.ready());
-    for(unsigned k=0;k<count;++k){ f.answer();assert(f.step()); }
-    assert(f.reader.report.observation.blocked & erhai_input::Stale);
-    assert(f.reader.report.chargeOnly);
-    erhai_battery_transport_lost();
-    assert(!erhai_charge_snapshot(row,sizeof row));
-    puts("PASS DCP transition, timed refresh, input loss, no false charging, asynchronous PMIC event");
+static void testWallChargerFixed9VAndNetCharging() {
+    Harness h;
+    h.runMs(6000, 25);
+    assert(erhai_battery_data_allowed() == 1);
+
+    // Unplug MacBook.
+    h.sim.setUnplugged();
+    h.sim.pushPanNotify();
+    h.runMs(5000, 25);
+    assert(erhai_battery_external() == 0);
+    assert(erhai_battery_data_allowed() == 0);
+    assert(!h.reader.service->flags.at("ExternalConnected"));
+
+    // Plug in OnePlus 100 W wall charger (adapter=2, real=8, 0x200b5a44 -> 0x200b0240, 6 PDOs).
+    const size_t setBase = h.sim.sets.size();
+    h.sim.setOnePlus100W();
+    h.sim.pushPanNotify();
+    h.runMs(12000, 25);
+
+    assert(h.sim.panAcks >= 2);
+    assert(h.sim.readPdosSends >= 1);
+    assert(erhai_battery_external() == 1);
+    assert(erhai_battery_data_allowed() == 0); // dedicated charger, PDO[0] bit 26 == 0
+    assert(h.reader.report.ucsiValid == 1);
+    assert(h.reader.report.ucsiPd == 1);
+    assert(h.reader.report.ucsiOrigin == SM8750_CONTRACT_PDO_FIRMWARE);
+    assert(h.reader.report.ucsiPdos == 6);
+    assert(h.reader.report.ucsiPdo[0] == 0x0a01912cu && h.reader.report.ucsiPdo[1] == 0x0002d12cu);
+
+    // Verify safe Fixed 9 V sequencing: standby ICL (500 mA) BEFORE Pdo=9000,
+    // followed by raised FCC (6000 mA from ChargeEnvelope, capped at fccMaxUA) and 3000 mA ICL once VBUS >= 7.5 V.
+    const int idxStandby = h.findSet(PBM_OP_USB_SET, PbmPropUsbInputLimit, 500000u, setBase);
+    const int idxPdo9 = h.findSet(PBM_OP_BATTERY_SET, PbmPropOplusSetPdo, 9000u, setBase);
+    const int idxIcl3A = h.findSet(PBM_OP_USB_SET, PbmPropUsbInputLimit, 3000000u, setBase);
+    const int idxFcc6A = h.findSet(PBM_OP_BATTERY_SET, PbmPropChargeControlLimit, 6000000u, setBase);
+    assert(idxStandby >= 0 && idxPdo9 > idxStandby && idxIcl3A > idxPdo9 && idxFcc6A > idxPdo9);
+
+    assert(h.reader.report.path == uint8_t(erhaipower::Supply::Fixed9));
+    assert(h.reader.report.pdoSet == 9000 && h.reader.report.iclSet == 3000 && h.reader.report.fccSet == 6000);
+    assert(h.reader.report.input.vbus == 9020 && h.reader.report.input.ibus == 3000);
+    assert(h.reader.report.input.mw == 27060);
+    assert(h.reader.report.ma == 2600 && h.reader.report.charging == 1);
+    assert(h.reader.service->flags.at("IsCharging"));
+    assert(h.reader.service->numbers.at("ErhaiInputVoltageMV") == 9020);
+    assert(h.reader.service->numbers.at("ErhaiInputPowerMW") == 27060);
+
+    // Run past 90 seconds continuously to verify zero dropout / zero spurious resets.
+    h.runMs(90000, 100);
+    assert(h.reader.report.path == uint8_t(erhaipower::Supply::Fixed9));
+    assert(h.reader.report.charging == 1 && h.reader.report.input.vbus == 9020 && h.reader.report.input.ibus == 3000);
+    puts("PASS OnePlus 100 W wall charger: UCSI 0x0240 commit, 6 PDOs, 9V/3A net charging sustained >90 s");
 }
 
-static void batteryCases() {
-    normal();rejects();power();partial();chargerHandoff();eventAndDrop();
-    for (auto field : fields) {
-        if (field.optional) continue;
-        Fixture f;
-        f.b.value[field.index]=INT32_MIN;
-        f.sweep(false);
-        assert(!f.reader.service);
-        f.b.value[field.index]=INT32_MAX;
-        f.sweep(false);
-        assert(!f.reader.service);
-    }
-    for (int fault=0;fault<7;fault++) {
-        Fixture f;
-        f.sweep();
-        if (fault==0) ++f.health.link_generation;
-        if (fault==1) ++f.health.charger_generation;
-        if (fault==2) f.health.fatal=1;
-        if (fault==3) f.health.crash[0]=1;
-        if (fault==4) erhai_battery_transport_lost();
-        if (fault==5) erhai_battery_link(0);
-        if (fault==6) f.health.charger_pd=0;
-        assert(!f.step(5000) && sends==baseCount && !f.reader.service->flags.at("BatteryInstalled"));
-    }
-    puts("PASS no publication on invalid data, no PMIC traffic after ADSP loss or generation change");
+static void testAdspStallRearmRecovery() {
+    Harness h;
+    h.sim.setOnePlus100W();
+    h.runMs(12000, 25);
+    assert(h.reader.report.path == uint8_t(erhaipower::Supply::Fixed9) && h.reader.report.charging == 1);
+
+    // Simulate ADSP charger firmware stalling at 0 mA for > 60 s.
+    const size_t beforeSets = h.sim.sets.size();
+    h.sim.simulateStall = true;
+    h.sim.recomputeElectrical();
+    h.runMs(75000, 50);
+
+    assert(h.reader.report.rearms >= 1);
+    const int offIdx = h.findSet(PBM_OP_BATTERY_SET, PbmPropOplusChargeEnable, 0u, beforeSets);
+    assert(offIdx >= 0);
+    const int onIdx = h.findSet(PBM_OP_BATTERY_SET, PbmPropOplusChargeEnable, 1u, size_t(offIdx) + 1);
+    assert(onIdx > offIdx);
+    assert(h.reader.report.charging == 1 && h.reader.report.input.ibus == 3000);
+    puts("PASS ADSP stall recovery: ChgEn 0 -> 1 re-arm restores charging after 60 s stall");
 }
-#ifndef ERHAI_BATTERY_FIXTURE
-int main() {batteryCases();}
-#endif
+
+static void testConnectorThermalDeratingAndHotCutoff() {
+    Harness h;
+    h.sim.setOnePlus100W();
+    // Warm USB connector (66 C >= 65 C) caps Fixed 9 V entry to 2.0 A (18 W).
+    h.sim.usbConnMc = 66000;
+    h.runMs(12000, 25);
+    assert(h.reader.report.path == uint8_t(erhaipower::Supply::Fixed9));
+    assert(h.reader.report.iclSet == 2000);
+    assert(h.reader.report.input.ibus == 2000);
+
+    // Over-temperature connector (81 C >= 80 C) latches hot cutoff & suspends buck input.
+    const size_t hotBase = h.sim.sets.size();
+    h.sim.usbConnMc = 81000;
+    h.runMs(8000, 25);
+    assert(h.reader.report.connHot == 1);
+    assert(h.reader.report.path == uint8_t(erhaipower::Supply::Base));
+    assert(h.hasSet(PBM_OP_USB_SET, PbmPropUsbInputLimit, 0u));
+    assert(h.reader.report.input.ibus == 0 && h.reader.report.charging == 0);
+
+    // Hysteresis: stays latched at 75 C (> 70 C cool threshold).
+    h.sim.usbConnMc = 75000;
+    h.runMs(6000, 25);
+    assert(h.reader.report.connHot == 1 && h.reader.report.input.ibus == 0);
+
+    // Once both connectors cool <= 70 C, releases input suspension (0xffffffff) and resumes 9 V / 3 A.
+    h.sim.usbConnMc = 40000;
+    h.sim.battConnMc = 38000;
+    h.runMs(16000, 25);
+    assert(h.reader.report.connHot == 0);
+    assert(h.findSet(PBM_OP_USB_SET, PbmPropUsbInputLimit, 0xffffffffu, hotBase) >= 0);
+    assert(h.reader.report.path == uint8_t(erhaipower::Supply::Fixed9));
+    assert(h.reader.report.iclSet == 3000 && h.reader.report.charging == 1);
+    puts("PASS Connector NTC warm 2 A derating, 80 C hot cutoff + suspend, 70 C hysteresis recovery");
+}
+
+static void testShutdownRollback9VTo5V() {
+    Harness h;
+    h.sim.setOnePlus100W();
+    h.runMs(12000, 25);
+    assert(h.reader.report.path == uint8_t(erhaipower::Supply::Fixed9));
+    assert(h.reader.report.input.vbus == 9020);
+    assert(__atomic_load_n(&shutdownSafe, __ATOMIC_ACQUIRE) == 0);
+
+    const size_t shutBase = h.sim.sets.size();
+    const uint64_t t0 = h.sim.now;
+    erhai_battery_prepare_shutdown();
+    unsigned wait = 15;
+    while (!__atomic_load_n(&shutdownSafe, __ATOMIC_ACQUIRE) && h.sim.now - t0 < 2000) {
+        wait = h.tick(wait);
+        assert(wait > 0);
+    }
+    const uint64_t elapsed = h.sim.now - t0;
+    assert(__atomic_load_n(&shutdownSafe, __ATOMIC_ACQUIRE) == 1);
+    assert(elapsed < 1500);
+    assert(h.findSet(PBM_OP_USB_SET, PbmPropUsbInputLimit, 500000u, shutBase) >= 0);
+    assert(h.findSet(PBM_OP_BATTERY_SET, PbmPropOplusSetPdo, 5000u, shutBase) >= 0);
+    assert(h.findSet(PBM_OP_USB_SET, PbmPropUsbInputLimit, 2000000u, shutBase) >= 0);
+    assert(h.reader.report.input.vbus == 5150);
+    printf("PASS Shutdown rollback 9 V -> 5 V completed in %llu ms (< 1500 ms bound)\n",
+           static_cast<unsigned long long>(elapsed));
+}
+
+static void testKillSwitchAndCustomCap() {
+    {
+        Harness ro(/*enableControl=*/false);
+        ro.sim.setOnePlus100W();
+        ro.runMs(10000, 25);
+        assert(ro.reader.report.stage == 3 && ro.reader.report.ctrlEnabled == 0);
+        assert(ro.reader.report.ucsiValid == 1 && ro.reader.report.ucsiPdos == 6);
+        assert(ro.sim.sets.empty() && ro.reader.report.setsOk == 0 && ro.reader.report.setsFail == 0);
+    }
+    {
+        Harness capped(/*enableControl=*/true, /*maxInputUA=*/1800000u);
+        capped.sim.setOnePlus100W();
+        capped.runMs(12000, 25);
+        assert(capped.reader.report.path == uint8_t(erhaipower::Supply::Fixed9));
+        assert(capped.reader.report.iclSet == 1800);
+    }
+    puts("PASS erhai-charge=0 read-only kill-switch and erhai-charge-max-ma input cap");
+}
+
+static void testFaultsQuietRelinkAndMalformedFrames() {
+    Harness h;
+    h.sim.setOnePlus100W();
+    h.runMs(12000, 25);
+    assert(h.reader.report.path == uint8_t(erhaipower::Supply::Fixed9));
+
+    // Malformed / short / wrong-owner / oversized frames are safely ignored.
+    uint8_t junk[600] = {};
+    erhai_battery_receive(nullptr, 24);
+    erhai_battery_receive(junk, 0);
+    erhai_battery_receive(junk, 11);
+    erhai_battery_receive(junk, sizeof(junk));
+    pbat_put32(junk, 0xdeadbeefu);
+    erhai_battery_receive(junk, 24);
+
+    // Quiet mode suspends service cleanly and resumes without corrupting charging.
+    h.health.quiet = 1;
+    assert(h.tick(25) == 250);
+    assert(h.reader.report.stage == 2 && h.reader.report.error == -16);
+    assert(!h.reader.service->flags.at("TelemetryValid"));
+    h.health.quiet = 0;
+    h.runMs(6000, 25);
+    assert(h.reader.report.stage == 3 && h.reader.report.path == uint8_t(erhaipower::Supply::Fixed9));
+
+    // Link drop + reconnect (transportReset) and charger PD generation restart (firmwareReset).
+    erhai_battery_link(0);
+    assert(h.tick(25) == 250);
+    assert(erhai_battery_external() == -1 && erhai_battery_data_allowed() == 0);
+    erhai_battery_link(1);
+    h.health.charger_generation = 2;
+    h.runMs(12000, 25);
+    assert(h.reader.report.stage == 3 && h.reader.report.path == uint8_t(erhaipower::Supply::Fixed9));
+
+    // UCSI transport timeout -> quarantine -> 30 s exponential-backoff relink recovery.
+    h.sim.dropUcsi = true;
+    h.sim.pushPanNotify();
+    h.runMs(3000, 50);
+    assert(h.reader.report.ucsiQuar == 1 && h.reader.report.ucsiTimeouts >= 1);
+    h.sim.dropUcsi = false;
+    h.runMs(35000, 100);
+    assert(h.reader.report.ucsiQuar == 0 && h.reader.report.ucsiRelinks >= 1 && h.reader.report.ucsiValid == 1);
+
+    // ADSP fatal crash terminates worker loop safely and marks shutdownSafe.
+    h.health.fatal = 1;
+    assert(h.tick(25) == 0);
+    assert(h.reader.report.stage == -3 && __atomic_load_n(&shutdownSafe, __ATOMIC_ACQUIRE) == 1);
+    puts("PASS Malformed frames, quiet pause/wake, link/ADSP reset, UCSI quarantine relink, ADSP fatal");
+}
+
+int main() {
+    testOplusReadPdosTrimming();
+    testMacBookBootAndDataPreserve();
+    testWallChargerFixed9VAndNetCharging();
+    testAdspStallRearmRecovery();
+    testConnectorThermalDeratingAndHotCutoff();
+    testShutdownRollback9VTo5V();
+    testKillSwitchAndCustomCap();
+    testFaultsQuietRelinkAndMalformedFrames();
+    puts("ALL ERHAI BATTERY + CHARGING TESTS PASSED");
+    return 0;
+}
