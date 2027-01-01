@@ -192,6 +192,9 @@ struct Report {
     uint8_t ucsiObj, ucsiStage, ucsiQuar;
     int32_t usbMc, battMc, ucsiErr;
     int32_t fvSet, fccSet, iclSet, pdoSet, chgEnSet;
+    int32_t chargeType, usbType, fastType, fccNow, bcStatus;
+    uint32_t fixedStep, fixedAicl, fixedCycle, zeroCount, offAfterMs;
+    int32_t aiclRc, offRc, onRc;
     uint32_t notifications, lastNotif, rearms, setsOk, setsFail, dropped;
     uint32_t lastOp, lastProp, lastVal;
     int32_t lastRc;
@@ -212,6 +215,8 @@ static uint32_t sequence;
     F(ucsiObj) F(ucsiStage) F(ucsiQuar) \
     F(usbMc) F(battMc) F(ucsiErr) \
     F(fvSet) F(fccSet) F(iclSet) F(pdoSet) F(chgEnSet) \
+    F(chargeType) F(usbType) F(fastType) F(fccNow) F(bcStatus) \
+    F(fixedStep) F(fixedAicl) F(fixedCycle) F(zeroCount) F(offAfterMs) F(aiclRc) F(offRc) F(onRc) \
     F(notifications) F(lastNotif) F(rearms) F(setsOk) F(setsFail) F(dropped) \
     F(lastOp) F(lastProp) F(lastVal) F(lastRc) \
     F(ucsiMv) F(ucsiMa) F(ucsiMaxMa) F(ucsiRdo) F(ucsiRelinks) F(ucsiTimeouts) \
@@ -322,6 +327,7 @@ struct Reader {
     bool cyclesKnown, authKnown, usbOnlineSeen, sessionReady, wasQuiet;
     bool subscribe, awaitingSubscription, readingPdos, attemptedPdos;
     bool connectorHot, controlEnabled;
+    uint32_t recoveryGeneration, recoveryErrors, recoveryTimeouts, recoveryDrops;
     uint32_t configuredMaxInputUA;
     uint64_t deadline, refresh, slowRefresh, contractRefresh, relinkAt, relinkMs;
 
@@ -337,6 +343,8 @@ struct Reader {
         model.maxInputUA = maxInputUA;
         model.pumpSourceUA = kPumpSource5VUA;
         model.otgBoostMa = 0; // OTG boost disabled in iPadOS buck/PD mode
+        model.fixed.enabled = enableControl;
+        recoveryGeneration = recoveryErrors = recoveryTimeouts = recoveryDrops = 0;
         sessionEpoch = linkGeneration = chargerGeneration = 0;
         publishedCycles = decided = decideAfter = setDone = relinks = sentFrames = 0;
         cycles = auth = hmac = 0;
@@ -361,6 +369,7 @@ struct Reader {
     }
 
     void resetSession(uint32_t epoch, uint32_t linkGen, uint32_t chargerGen, bool ready, bool firmwareChanged) {
+        model.fixed.cancel();
         if (firmwareChanged) model.firmwareReset();
         else model.transportReset();
         sessionEpoch = epoch;
@@ -518,6 +527,43 @@ struct Reader {
         }
     }
 
+    // A fresh dedicated fixed contract, not just the cached SET result
+    // or the Type-C adapter classification. No new PMIC reads are issued.
+    bool allowFixedRecovery(const erhaipower::Facts &f, uint64_t now) const {
+        const auto &c = contract;
+        const auto &v = battery.value;
+        const uint32_t drops = __atomic_load_n(&inbox.dropped, __ATOMIC_ACQUIRE);
+        if (model.fixed.attempted &&
+            (recoveryGeneration != c.generation || recoveryErrors != battery.errors ||
+             recoveryTimeouts != battery.timeouts || recoveryDrops != drops)) return false;
+        return !f.stop && !f.inputSuspend && controlEnabled && battery.enabled &&
+            c.initialized && c.linked && !c.quarantined && !c.last_error && !c.connector_event &&
+            c.version == 0x110 && c.status_bytes == 9 && (c.status_flags >> 16) == 0x200bu &&
+            !(c.status_flags & 0x8000u) && !(c.status_raw[8] & 0xfeu) &&
+            sm8750_contract_fresh(&c, now) && f.port.known && c.connected && c.sink && c.pd &&
+            c.protocol == SM8750_CONTRACT_FIXED && c.object == 2 && c.mv == 9000 &&
+            c.pdos >= 2 && c.pdos <= 7 && !(c.source_pdo[0] & (1u << 26)) &&
+            erhaipower::fixedPdo(c.source_pdo[1], 9000) &&
+            c.ma >= model.supply.lockedUA / 1000 && c.source_ma >= model.supply.lockedUA / 1000 &&
+            f.usb.known && f.usb.online && f.usb.vbusUV >= 8550000 && f.usb.vbusUV <= 9450000 &&
+            f.usb.adapterType == 2 && f.usb.realKnown && f.usb.realType == 8 &&
+            f.usb.ibusKnown && f.usb.ibusUA >= 0 && f.usb.ibusUA <= 2000000 &&
+            f.usb.iclUA == model.supply.lockedUA && f.usb.iclUA <= kDefaultMaxInputUA &&
+            f.battery.known && f.battery.qualified && f.battery.enableKnown &&
+            f.battery.temp >= 150 && f.battery.temp < 400 &&
+            f.battery.capacity >= 1000 && f.battery.capacity < 9000 &&
+            f.battery.mv >= 3300 && f.battery.mv < 4350 &&
+            f.battery.fccKnown && f.battery.fccMaxKnown && f.battery.fccUA &&
+            f.battery.fccUA <= f.battery.fccMaxUA &&
+            pagani_bm_has(&battery, PbmPresent) && v[PbmPresent] == 1 &&
+            pagani_bm_has(&battery, PbmHealth) && v[PbmHealth] == 1 &&
+            pagani_bm_has(&battery, PbmStatus) &&
+            (v[PbmStatus] == 1 || v[PbmStatus] == 2) &&
+            pagani_bm_has(&battery, PbmUsbFastType) && !v[PbmUsbFastType] &&
+            pagani_bm_has(&battery, PbmUsbPpsStatus) && !v[PbmUsbPpsStatus] &&
+            usbMc >= 10000 && usbMc < kConnWarmMc && battMc >= 10000 && battMc < kConnWarmMc;
+    }
+
     void runChargeModel(uint64_t now) {
         PbmState &b = battery;
         erhaipower::ChargeModel &m = model;
@@ -536,7 +582,20 @@ struct Reader {
             return;
         decided = b.cycles_done;
         const erhaipower::Facts f = buildFacts(now);
+        m.fixed.verified = allowFixedRecovery(f, now);
+        // Defer a recovery decision while a UCSI transaction or an
+        // attachment event is unresolved. Normal rollback takes priority.
+        m.fixed.refreshing = contract.stage != Sm8750ContractIdle || contract.in_flight ||
+            contract.wire || contract.notify_pending || contract.wanted;
+        const bool before = m.fixed.attempted;
         const erhaipower::Write w = m.decide(f, now);
+        if (!before && m.fixed.attempted) {
+            recoveryGeneration = contract.generation;
+            recoveryErrors = b.errors;
+            recoveryTimeouts = b.timeouts;
+            recoveryDrops = __atomic_load_n(&inbox.dropped, __ATOMIC_ACQUIRE);
+            refresh = now + 1000;
+        }
         if (w.valid) {
             if (!leverAllowed(w.lever)) {
                 m.ack(-1, now);
@@ -580,6 +639,13 @@ struct Reader {
         report.charging = sample.charging ? 1 : 0;
         report.full = sample.full ? 1 : 0;
         report.input = sample.input;
+        auto field = [&](int k) {
+            return pagani_bm_has(&battery, k) ? battery.value[k] : int32_t(-1);
+        };
+        report.chargeType = field(PbmChargeType);
+        report.usbType = field(PbmUsbType);
+        report.fastType = field(PbmUsbFastType);
+        report.fccNow = bounded(field(PbmChargeLimit), 30000000, 1000);
         report.chargeOnly = computeChargeOnly(sample, now);
         report.cycles = battery.cycles_done;
         report.stage = 3;
@@ -614,6 +680,14 @@ struct Reader {
         report.pdoSet = appliedVal(Pdo);
         report.chgEnSet = appliedVal(ChgEn);
         report.rearms = model.cell.rearms;
+        report.fixedStep = model.fixed.step;
+        report.fixedAicl = model.fixed.attempted;
+        report.fixedCycle = model.fixed.cycled;
+        report.zeroCount = model.fixed.zeroCount;
+        report.offAfterMs = model.fixed.offAfterMs;
+        report.aiclRc = model.fixed.aiclRc;
+        report.offRc = model.fixed.offRc;
+        report.onRc = model.fixed.onRc;
         report.setsOk = battery.sets_ok;
         report.setsFail = battery.sets_failed;
         report.dropped = __atomic_load_n(&inbox.dropped, __ATOMIC_RELAXED);
@@ -642,6 +716,7 @@ struct Reader {
         report.ucsiRdo = contract.rdo;
         report.ucsiRelinks = relinks;
         report.ucsiTimeouts = contract.timeouts;
+        report.bcStatus = report.ucsiStatus && contract.status_bytes >= 9 ? contract.status_raw[8] : -1;
         for (unsigned i = 0; i < 7; ++i) report.ucsiPdo[i] = contract.source_pdo[i];
         if (report.stage == 3 && report.usb && report.ucsiStatus &&
             contract.connected && contract.sink && contract.pd && contract.pdos > 0) {
@@ -676,6 +751,7 @@ struct Reader {
             return 250;
         }
         if (h.quiet) {
+            model.fixed.cancel();
             wasQuiet = true;
             invalidateService(2, -16);
             syncTelemetry(now);
@@ -769,7 +845,7 @@ struct Reader {
             const bool usbOn = pagani_bm_has(&battery, PbmUsbOnline) && battery.value[PbmUsbOnline] != 0;
             const erhaipower::Facts curFacts = buildFacts(now);
             const uint64_t period = (stopping && !rolledBack) ? 250 :
-                model.rising(curFacts) ? 1000 :
+                (model.rising(curFacts) || model.fixed.sampling()) ? 1000 :
                 usbOn ? erhaipower::cellPeriodMs : 5000;
             refresh = now + period;
             if (slow) slowRefresh = now + 60000;
@@ -957,7 +1033,9 @@ extern "C" int erhai_charge_snapshot(char *dst, unsigned bytes) {
     const int n = snprintf(dst, bytes,
         "[charge] ctrl=%u stop=%u hot=%u data_off=%u layout=%u notify=%u notif_cnt=%u last_n=%x "
         "usb_mc=%d batt_mc=%d path=%u reason=%u cell=%u fv=%d fcc=%d icl_set=%d pdo_set=%d "
-        "chgen_set=%d rearms=%u sets_ok=%u sets_fail=%u drop=%u last=%x:%u=%u(%d)\n"
+        "chgen_set=%d rearms=%u sets_ok=%u sets_fail=%u drop=%u last=%x:%u=%u(%d) "
+        "chg_type=%d usb_type=%d fast_type=%d fcc_now=%d bc_raw=%d "
+        "aicl9=%u rearm9=%u state9=%u zero9=%u off_after_ms=%u aicl9_rc=%d off9_rc=%d on9_rc=%d\n"
         "[ucsi] init=%u valid=%u status=%u conn=%u sink=%u pd=%u origin=%u pdos=%u obj=%u "
         "mv=%u ma=%u max_ma=%u rdo=%08x st=%u err=%d quar=%u relink=%u to=%u "
         "pdo=%08x/%08x/%08x/%08x/%08x/%08x\n",
@@ -965,6 +1043,8 @@ extern "C" int erhai_charge_snapshot(char *dst, unsigned bytes) {
         r.notifications, r.lastNotif, r.usbMc, r.battMc, r.path, r.pathReason, r.cellPhase,
         r.fvSet, r.fccSet, r.iclSet, r.pdoSet, r.chgEnSet, r.rearms, r.setsOk, r.setsFail, r.dropped,
         r.lastOp, r.lastProp, r.lastVal, r.lastRc,
+        r.chargeType, r.usbType, r.fastType, r.fccNow, r.bcStatus,
+        r.fixedAicl, r.fixedCycle, r.fixedStep, r.zeroCount, r.offAfterMs, r.aiclRc, r.offRc, r.onRc,
         r.ucsiInit, r.ucsiValid, r.ucsiStatus, r.ucsiConn, r.ucsiSink, r.ucsiPd, r.ucsiOrigin,
         r.ucsiPdos, r.ucsiObj, r.ucsiMv, r.ucsiMa, r.ucsiMaxMa, r.ucsiRdo, r.ucsiStage, r.ucsiErr,
         r.ucsiQuar, r.ucsiRelinks, r.ucsiTimeouts,

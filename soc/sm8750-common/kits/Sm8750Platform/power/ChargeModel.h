@@ -25,6 +25,38 @@ struct ChargeModel {
     Levers levers;
     CellSample sample = {};           // the last good one
     bool online = false, portConnected = false, held = false, stallOff = false;
+#ifdef ERHAI_IPADOS27
+    // Opted in by the board reader only. "verified" is renewed on each
+    // complete sweep, independently of the cached voltage and current votes.
+    struct FixedRecovery {
+        enum Step : uint8_t { Idle, Detect, Waiting, Disable, Rest, Enable, Done, Aborted };
+        Step step = Idle;
+        bool enabled = false, verified = false, attempted = false, cycled = false;
+        bool holdEnable = false, refreshing = false;
+        int32_t aiclRc = -1, offRc = -1, onRc = -1;
+        uint64_t ackAt = 0, lastZero = 0;
+        uint32_t zeroCount = 0, offAfterMs = 0;
+        void cancel() {
+            verified = false;
+            if (step != Idle && step != Done) step = Aborted;
+        }
+        bool sampling() const { return step >= Detect && step <= Enable; }
+        void answer(Write w, int rc, uint64_t now) {
+            if (step == Detect && w.lever == Aicl) {
+                aiclRc = rc;
+                step = rc ? Aborted : Waiting;
+                ackAt = lastZero = now;
+            } else if (step == Disable && w.lever == ChgEn && w.value == 0) {
+                offRc = rc;
+                step = rc ? Aborted : Rest;
+            } else if (step == Enable && w.lever == ChgEn && w.value == 1) {
+                onRc = rc;
+                step = rc ? Aborted : Done;
+                if (!rc) holdEnable = false;
+            }
+        }
+    } fixed;
+#endif
     bool releasing = false, releaseEnable = false;
     bool fccTouched = false, pendingOffline = false;
     Plan planned;                     // the last decision's plan
@@ -120,6 +152,9 @@ struct ChargeModel {
         const Write w = levers.pending;
         levers.inFlight = false;
         last = w; lastResult = result;
+#ifdef ERHAI_IPADOS27
+        fixed.answer(w, result, now);
+#endif
         if (!result) {
             levers.applied[w.lever] = {true, w.value};
             if (w.lever == Aicl) supply.aiclDone = true;
@@ -178,6 +213,14 @@ struct ChargeModel {
         else if (!online && ppsRevert(f, now)) supply.leave();   // offline the revert needs no VBUS
         const bool session = online && (r.open || r.closing);
         if (online && !session) supervise(f, now);
+#ifdef ERHAI_IPADOS27
+        if (fixed.enabled && supply.path == Supply::Fixed9) {
+            // Recompute a lower ceiling even if the connector warmed up
+            // after the handover. Never raise it on stale capabilities.
+            if (supply.lockedUA > maxInputUA) supply.lockedUA = maxInputUA;
+            if (s.fixedUA && supply.lockedUA > s.fixedUA) supply.lockedUA = s.fixedUA;
+        }
+#endif
 
         Plan p;
         if (session) {}
@@ -220,7 +263,26 @@ struct ChargeModel {
 
         Write w = otgWrite(true, now);
         bool fromLevers = false;
+#ifdef ERHAI_IPADOS27
+        // An uncertain toggle must not be repeated by the ordinary retry
+        // queue. Preserve mandatory disables and input rollback on shutdown.
+        if (fixed.holdEnable) {
+            if (f.usb.known && !f.usb.online && f.port.known && !f.port.connected) {
+                fixed.cancel();
+                fixed.holdEnable = false;
+            } else if (fixed.step == FixedRecovery::Aborted && p.enable.value) {
+                p.enable = {};
+                p.disableFirst = false;
+            }
+        }
+#endif
         if (!w.valid) { w = levers.next(p, now); fromLevers = w.valid; }
+#ifdef ERHAI_IPADOS27
+        if (fixed.enabled) {
+            recoverFixed(f, s, now, p, w);
+            fromLevers = fromLevers || (w.valid && (w.lever == Aicl || w.lever == ChgEn));
+        }
+#endif
         if (!w.valid) w = otgWrite(false, now);
         if (w.valid) {
             levers.inFlight = true; levers.pending = w; levers.scripted = fromLevers && levers.script.active();
@@ -231,6 +293,82 @@ struct ChargeModel {
     }
 
 private:
+#ifdef ERHAI_IPADOS27
+    // Only the normal lever scheduler sends commands. Do not discharge
+    // a safety hold or force an enable when the supervisor says no.
+    void recoverFixed(const Facts &f, const Source &s, uint64_t now, Plan &p, Write &w) {
+        using R = FixedRecovery;
+        if (fixed.step == R::Rest) {
+            if (f.battery.enableKnown && f.battery.enable == 1 && !held && !cell.disable &&
+                !cell.timeLimited && !cell.overVoltage && !f.stop && !f.inputSuspend) {
+                // The firmware turned charging back on independently. Do
+                // not send another off/on pair or count a synthetic ACK.
+                fixed.cancel();
+                fixed.holdEnable = false;
+                stallOff = false;
+                if (w.valid && w.lever == ChgEn) w = {};
+                return;
+            }
+            if (w.valid && w.lever == ChgEn && w.value == 1) {
+                if (fixed.verified && !fixed.refreshing && f.battery.enableKnown && f.battery.enable == 0 &&
+                    !f.stop && !f.inputSuspend && !held &&
+                    !cell.timeLimited && !cell.disable && !cell.overVoltage &&
+                    online && supply.path == Supply::Fixed9 && supply.risen(f))
+                    fixed.step = R::Enable;
+                else {
+                    w = {};
+                    if (!online || f.stop || supply.path != Supply::Fixed9 ||
+                        now < fixed.ackAt || now - fixed.ackAt > 20000) fixed.cancel();
+                }
+            }
+            return;
+        }
+        if (fixed.step != R::Idle && fixed.step != R::Waiting) return;
+        const bool guard = fixed.verified && !held && !f.stop && !f.inputSuspend &&
+            online && supply.path == Supply::Fixed9 && fixedMv == 9000 && supply.risen(f) &&
+            !supply.suspended && !supply.pump.open && !supply.pump.closing &&
+            s.dedicated && s.listed && s.pd && s.fixedUA >= supply.lockedUA &&
+            f.usb.ibusKnown && f.usb.ibusUA == 0 && f.usb.iclUA == supply.lockedUA &&
+            supply.lockedUA > supply.standby() && supply.lockedUA <= 2000000 &&
+            levers.same(Icl, supply.lockedUA) && levers.same(Pdo, 9000) && levers.same(ChgEn, 1) &&
+            f.battery.known && f.battery.qualified && f.battery.enableKnown && f.battery.enable == 1 &&
+            f.battery.ma <= 0 && f.battery.mv < cell.cutoffMv && cell.phase == Cell::Normal &&
+            !cell.disable && !cell.timeLimited && !cell.overVoltage && cell.tempRegion >= 2 &&
+            cell.tempRegion < 7 && p.enable.on && p.enable.value && levers.cellDone(p);
+        if (!guard) {
+            if (fixed.step == R::Waiting) fixed.cancel();
+            return;
+        }
+        if (w.valid || levers.script.active() || fixed.refreshing) return;
+        if (fixed.step == R::Idle) {
+            if (fixed.attempted || now < levers.retryAt[Aicl]) return;
+            p.aicl = true;
+            w = levers.next(p, now);
+            if (w.valid && w.lever == Aicl) {
+                fixed.attempted = true;
+                fixed.step = R::Detect;
+            }
+            return;
+        }
+        if (now < fixed.lastZero || now - fixed.lastZero > 3500) {
+            fixed.cancel();
+            return;
+        }
+        fixed.lastZero = now;
+        ++fixed.zeroCount;
+        if (now - fixed.ackAt < 8000 || fixed.zeroCount < 3 || now < levers.retryAt[ChgEn]) return;
+        cellPlan(cell, true, p);
+        w = levers.next(p, now);
+        if (w.valid && w.lever == ChgEn && w.value == 0) {
+            fixed.step = R::Disable;
+            fixed.holdEnable = fixed.cycled = stallOff = true;
+            fixed.offAfterMs = uint32_t(now - fixed.ackAt);
+            ++cell.rearms;
+            cell.stallTiming = false;
+            cell.nextSample = now + cellPeriodMs;
+        }
+    }
+#endif
     // qcom_battmgr_otg_init and qcom_battmgr_otg_worker. First (before any
     // charging write): the boost off as soon as the sink is gone. Last: source
     // detection enabled once per service generation; the boost on only after
@@ -827,6 +965,13 @@ private:
         cell.recharged = false;
         // The firmware's own charge timers can end a charge the AP wants:
         // the enable is off until the next sample, then on again.
+#ifdef ERHAI_IPADOS27
+        // Do not stack a second, delayed rearm on top of this one-shot.
+        if (fixed.enabled && (fixed.attempted || supply.path == Supply::Fixed9)) {
+            cell.stallTiming = false;
+            return;
+        }
+#endif
         if (cell.stalled(sample, !cell.disable && !cell.timeLimited && !held, now)) stallOff = true;
     }
 

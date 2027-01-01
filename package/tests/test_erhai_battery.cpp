@@ -79,6 +79,9 @@ static Sm8750AdspChannel gPmic;
 
 struct SetRecord {
     uint32_t opcode, property, value;
+    uint64_t atMs;
+    int32_t vbusUv, ibusUa, iclUa;
+    uint32_t rdo;
 };
 
 struct Opd2413Sim {
@@ -108,6 +111,15 @@ struct Opd2413Sim {
     uint32_t ucsiRdo = 0;
     unsigned statusCalls = 0;
     bool simulateStall = false;
+    int failToggle = -1;
+    bool loseToggleAck = false;
+    uint8_t bcStatus = 0;
+    // A contract and successful SET replies do not establish current flow.
+    // Model the two possible recoveries and a non-recovering source separately.
+    enum class Fixed9Flow { Normal, AfterAicl, AfterRearm, Stuck, AiclRefused, AiclTimeout };
+    Fixed9Flow flow = Fixed9Flow::Normal;
+    uint64_t aiclAckDue = 0, aiclAckAt = 0;
+    bool rearmOffSeen = false;
 
     // Exact OnePlus VCBAUACH 100 W PDO list captured on OPD2413 Rounds 09/10/11.
     static constexpr uint32_t kOnePlusPdos[6] = {
@@ -203,6 +215,29 @@ struct Opd2413Sim {
         batt[9] = 1350000;     // still net discharging at 5 V
     }
 
+    void setFixed9Replay(Fixed9Flow behavior) {
+        setOnePlus100W();
+        flow = behavior;
+        batt[4] = 8200;
+        batt[7] = 4160000;
+        batt[11] = 4500000;
+        batt[12] = 2800;
+        batt[14] = 9840000;
+        usb[26] = 0;
+    }
+
+    void deliverDelayedReply() {
+        if (!aiclAckDue || now < aiclAckDue) return;
+        aiclAckDue = 0;
+        aiclAckAt = now;
+        uint8_t rsp[PBM_REQUEST_BYTES] = {};
+        pbat_put32(rsp, PBM_OWNER);
+        pbat_put32(rsp + 4, PBM_TYPE_REQUEST);
+        pbat_put32(rsp + 8, PBM_OP_USB_SET);
+        pbat_put32(rsp + 12, PbmPropOplusRerunAicl);
+        erhai_battery_receive(rsp, sizeof(rsp));
+    }
+
     void pushPanNotify() {
         uint8_t msg[16] = {};
         pbat_put32(msg, USBC_PAN_OWNER);
@@ -253,6 +288,12 @@ struct Opd2413Sim {
         }
         const int32_t effIcl = (usb[5] == -1) ? 3000000 : usb[5];
         if (usb[1] >= 8000000) {
+            if (flow != Fixed9Flow::Normal) {
+                usb[3] = 0;              // 9 V reached, no input current
+                batt[0] = chgOn ? 1 : 2; // ADSP status can still say charging
+                batt[9] = 3464000;       // the cell actually supplies 3.464 A
+                return;
+            }
             usb[3] = effIcl < 3000000 ? effIcl : 3000000;
             if (chgOn && usb[3] >= 1800000) {
                 batt[0] = 1;
@@ -297,7 +338,7 @@ struct Opd2413Sim {
             }
             pbat_put32(ucsiMsgIn, flags);
             pbat_put32(ucsiMsgIn + 4, ucsiRdo);
-            ucsiMsgIn[8] = 0;
+            ucsiMsgIn[8] = bcStatus;
             ucsiCci = (1u << 31) | (9u << 8);
         } else {
             assert(false && "Unexpected UCSI command (GET_PDOS must not be sent when features=0)");
@@ -421,7 +462,36 @@ struct Opd2413Sim {
         } else if (op == PBM_OP_BATTERY_SET || op == PBM_OP_USB_SET) {
             assert(layoutObservedOplus && "No vendor write allowed before runtime OPLUS probe!");
             checkSafetyAllowlist(op, prop);
-            sets.push_back({op, prop, val});
+            sets.push_back({op, prop, val, now, usb[1], usb[3], usb[5], ucsiRdo});
+            if (aiclAckAt && op == PBM_OP_BATTERY_SET && prop == PbmPropOplusChargeEnable &&
+                failToggle == int(val)) {
+                if (!loseToggleAck) {
+                    pbat_put32(rsp + 20, 5u);
+                    erhai_battery_receive(rsp, sizeof(rsp));
+                }
+                return 0;
+            }
+            const bool aicl9 = op == PBM_OP_USB_SET && prop == PbmPropOplusRerunAicl &&
+                               usb[1] >= 8000000;
+            if (aicl9) {
+                assert(val == 0);
+                if (flow == Fixed9Flow::AiclTimeout) return 0;
+                if (flow == Fixed9Flow::AiclRefused) {
+                    pbat_put32(rsp + 20, 5u);
+                    erhai_battery_receive(rsp, sizeof(rsp));
+                    return 0;
+                }
+                if (flow == Fixed9Flow::Stuck || flow == Fixed9Flow::AfterRearm) {
+                    // Separate submission from success so the 8 s clock must start at ACK.
+                    assert(!aiclAckDue && !aiclAckAt);
+                    aiclAckDue = now + 1250;
+                    return 0;
+                }
+                if (!setResult) {
+                    aiclAckAt = now;
+                    if (flow == Fixed9Flow::AfterAicl) flow = Fixed9Flow::Normal;
+                }
+            }
             pbat_put32(rsp + 16, val);
             pbat_put32(rsp + 20, setResult);
             if (!setResult) {
@@ -429,6 +499,10 @@ struct Opd2413Sim {
                     if (prop == PbmPropOplusChargeEnable) {
                         batt[24] = int32_t(val);
                         if (val == 1 && simulateStall) simulateStall = false;
+                        if (flow == Fixed9Flow::AfterRearm && aiclAckAt && usb[1] >= 8000000) {
+                            if (!val) rearmOffSeen = true;
+                            else if (rearmOffSeen) flow = Fixed9Flow::Normal;
+                        }
                     } else if (prop == PbmPropChargeControlLimit) {
                         batt[10] = int32_t(val);
                     } else if (prop == PbmPropOplusSetPdo && source == SourceKind::OnePlus100W) {
@@ -507,6 +581,7 @@ struct Harness {
 
     unsigned tick(uint64_t dt = 20) {
         sim.now += dt;
+        sim.deliverDelayedReply();
         const unsigned wait = reader.step(sim.now, health);
         record(reader.report);
         return wait;
@@ -531,6 +606,33 @@ struct Harness {
             if (sim.sets[i].opcode == op && sim.sets[i].property == prop && sim.sets[i].value == val)
                 return int(i);
         return -1;
+    }
+
+    unsigned countSet(uint32_t op, uint32_t prop, uint32_t val, size_t start = 0) const {
+        unsigned n = 0;
+        for (size_t i = start; i < sim.sets.size(); ++i) {
+            const auto &s = sim.sets[i];
+            if (s.opcode == op && s.property == prop && s.value == val) ++n;
+        }
+        return n;
+    }
+
+    void checkChargeField(const char *name, int value) const {
+        char buf[1024];
+        const int n = erhai_charge_snapshot(buf, sizeof(buf));
+        assert(n > 0 && size_t(n) == strlen(buf));
+        const std::string line(buf, strcspn(buf, "\n"));
+        assert(line.starts_with("[charge] "));
+        const std::string key = std::string(" ") + name + "=";
+        const auto pos = line.find(key);
+        assert(pos != std::string::npos && line.find(key, pos + 1) == std::string::npos);
+        const auto from = pos + key.size();
+        assert(line.substr(from, line.find(' ', from) - from) == std::to_string(value));
+    }
+
+    void checkRecovery(int attempts, int rearms) const {
+        checkChargeField("aicl9", attempts);
+        checkChargeField("rearm9", rearms);
     }
 };
 
@@ -590,6 +692,11 @@ static void testMacBookBootAndDataPreserve() {
     assert(nc > 0 && size_t(nc) == strlen(buf));
     assert(strstr(buf, "[charge] ctrl=1 stop=0 hot=0 data_off=0 layout=1 notify=1 "));
     assert(strstr(buf, "[ucsi] init=1 valid=0 status=1 conn=1 sink=1 pd=0 "));
+    h.checkChargeField("chg_type", 1);
+    h.checkChargeField("usb_type", 1);
+    h.checkChargeField("fast_type", 0);
+    h.checkChargeField("fcc_now", h.sim.batt[10] / 1000);
+    h.checkRecovery(0, 0);
     for (int i = 1; i <= nc; ++i) {
         memset(buf, 'z', sizeof(buf));
         assert(!erhai_charge_snapshot(buf, unsigned(i)) && buf[0] == 0 && buf[i] == 'z');
@@ -647,6 +754,8 @@ static void testWallChargerFixed9VAndNetCharging() {
     h.runMs(90000, 100);
     assert(h.reader.report.path == uint8_t(erhaipower::Supply::Fixed9));
     assert(h.reader.report.charging == 1 && h.reader.report.input.vbus == 9020 && h.reader.report.input.ibus == 2000);
+    h.checkRecovery(0, 0);
+    assert(h.findSet(PBM_OP_USB_SET, PbmPropOplusRerunAicl, 0, size_t(idxPdo9)) == -1);
     puts("PASS OnePlus 100 W wall charger: UCSI 0x0240 commit, 6 PDOs, 9V/2A net charging sustained >90 s");
 }
 
@@ -669,6 +778,221 @@ static void testAdspStallRearmRecovery() {
     assert(onIdx > offIdx);
     assert(h.reader.report.charging == 1 && h.reader.report.input.ibus == 2000);
     puts("PASS ADSP stall recovery: ChgEn 0 -> 1 re-arm restores charging after 60 s stall");
+}
+
+using Fixed9Flow = Opd2413Sim::Fixed9Flow;
+
+// Replay the transition observed on the tablet. Count the actual packets
+// starting at the fixed PDO request, excluding normal startup cell writes.
+static size_t waitForAicl9(Harness &h, Fixed9Flow flow) {
+    h.sim.setFixed9Replay(flow);
+    const uint64_t end = h.sim.now + 35000;
+    int request = -1, attempt = -1;
+    while (h.sim.now < end && attempt < 0) {
+        assert(h.tick(10));
+        request = h.findSet(PBM_OP_BATTERY_SET, PbmPropOplusSetPdo, 9000);
+        if (request >= 0)
+            attempt = h.findSet(PBM_OP_USB_SET, PbmPropOplusRerunAicl, 0, size_t(request));
+    }
+    assert(request >= 0 && attempt > request);
+    const int raised = h.findSet(PBM_OP_USB_SET, PbmPropUsbInputLimit, 2000000, size_t(request));
+    assert(raised > request && raised < attempt);
+    const auto &a = h.sim.sets[size_t(attempt)];
+    assert(a.atMs > h.sim.sets[size_t(raised)].atMs);
+    assert(a.vbusUv == 9020000 && a.ibusUa == 0 && a.iclUa == 2000000 && a.rdo == 0x2304b12cu);
+    const Report &r = h.reader.report;
+    assert(r.ucsiValid && r.ucsiPd && r.ucsiSink && r.ucsiObj == 2 && r.ucsiMv == 9000);
+    assert(r.input.status == 1 && r.input.enabled == 1 && r.input.limit == 2000);
+    assert(r.input.ibus == 0 && r.input.mw == 0 && r.ma == -3464 && !r.charging);
+    assert(!h.reader.service->flags.at("IsCharging"));
+    assert(h.findSet(PBM_OP_BATTERY_SET, PbmPropOplusChargeEnable, 0, size_t(raised)) < 0);
+    h.checkChargeField("chg_type", 1);
+    h.checkChargeField("usb_type", 4);
+    h.checkChargeField("fast_type", 0);
+    h.checkChargeField("fcc_now", 4500);
+    return size_t(attempt);
+}
+
+static void testFixed9AiclRestoresInput() {
+    Harness h;
+    const size_t at = waitForAicl9(h, Fixed9Flow::AfterAicl);
+    h.runMs(120000, 20);
+    assert(h.sim.aiclAckAt != 0);
+    assert(h.countSet(PBM_OP_USB_SET, PbmPropOplusRerunAicl, 0, at) == 1);
+    assert(!h.countSet(PBM_OP_BATTERY_SET, PbmPropOplusChargeEnable, 0, at));
+    assert(!h.countSet(PBM_OP_BATTERY_SET, PbmPropOplusChargeEnable, 1, at));
+    assert(h.reader.report.input.ibus == 2000 && h.reader.report.charging && h.reader.report.ma > 0);
+    h.checkRecovery(1, 0);
+    puts("PASS Fixed9 zero IBUS: AICL restored input, no charge-enable cycle");
+}
+
+static void testFixed9OneRearm(Fixed9Flow flow) {
+    Harness h;
+    const size_t at = waitForAicl9(h, flow);
+    const uint64_t submitted = h.sim.sets[at].atMs;
+    h.runMs(1400, 10);
+    const uint64_t ack = h.sim.aiclAckAt;
+    assert(ack == submitted + 1250 && !h.reader.report.setsFail);
+    // A burst of real battery-status notifications must not age the timer.
+    for (unsigned i = 0; i < 8; ++i) {
+        h.sim.pushPbmNotify(0x80);
+        h.runMs(800, 10);
+    }
+    while (h.sim.now + 10 < ack + 8000) assert(h.tick(10));
+    assert(!h.countSet(PBM_OP_BATTERY_SET, PbmPropOplusChargeEnable, 0, at));
+    h.checkRecovery(1, 0);
+    int off = -1;
+    while (off < 0 && h.sim.now < ack + 22000) {
+        assert(h.tick(10));
+        off = h.findSet(PBM_OP_BATTERY_SET, PbmPropOplusChargeEnable, 0, at);
+    }
+    assert(off > int(at));
+    const uint64_t cut = h.sim.sets[size_t(off)].atMs;
+    assert(cut >= ack + 8000);
+    assert(h.sim.batt[24] == 0 && h.sim.usb[3] == 0);
+    const uint64_t supervision = h.reader.model.cell.nextSample;
+    const auto cycles = h.reader.report.cycles;
+    h.runMs(120000, 20);
+    const int on = h.findSet(PBM_OP_BATTERY_SET, PbmPropOplusChargeEnable, 1, size_t(off) + 1);
+    assert(on > off);
+    const uint64_t restored = h.sim.sets[size_t(on)].atMs;
+    assert(restored > cut && restored >= supervision && restored <= cut + 10000);
+    assert(h.reader.report.cycles > cycles && h.sim.batt[24] == 1);
+    assert(h.countSet(PBM_OP_USB_SET, PbmPropOplusRerunAicl, 0, at) == 1);
+    assert(h.countSet(PBM_OP_BATTERY_SET, PbmPropOplusChargeEnable, 0, at) == 1);
+    assert(h.countSet(PBM_OP_BATTERY_SET, PbmPropOplusChargeEnable, 1, at) == 1);
+    h.checkRecovery(1, 1);
+    if (flow == Fixed9Flow::AfterRearm) {
+        assert(h.sim.rearmOffSeen && h.reader.report.input.ibus == 2000);
+        assert(h.reader.report.charging && h.reader.report.ma > 0);
+    } else {
+        assert(flow == Fixed9Flow::Stuck);
+        assert(!h.reader.report.charging && h.reader.report.ma == -3464);
+        assert(h.reader.report.input.status == 1 && h.reader.report.input.ibus == 0);
+    }
+    printf("PASS Fixed9 %s: ACK to off %llu ms, off to on %llu ms, no repeat over 120 s\n",
+           flow == Fixed9Flow::Stuck ? "permanent zero" : "input restored on re-arm",
+           static_cast<unsigned long long>(cut - ack), static_cast<unsigned long long>(restored - cut));
+}
+
+static void testFixed9AiclFailed(Fixed9Flow flow) {
+    Harness h;
+    const size_t at = waitForAicl9(h, flow);
+    h.runMs(120000, 20);
+    assert(h.reader.report.setsFail > 0 && !h.sim.aiclAckAt);
+    assert(h.countSet(PBM_OP_USB_SET, PbmPropOplusRerunAicl, 0, at) == 1);
+    assert(!h.countSet(PBM_OP_BATTERY_SET, PbmPropOplusChargeEnable, 0, at));
+    assert(!h.countSet(PBM_OP_BATTERY_SET, PbmPropOplusChargeEnable, 1, at));
+    assert(h.reader.report.input.ibus == 0 && !h.reader.report.charging);
+    h.checkRecovery(1, 0);
+    puts(flow == Fixed9Flow::AiclTimeout ? "PASS Fixed9 missing ACK: no retry or re-arm" :
+                                         "PASS Fixed9 refused ACK: no retry or re-arm");
+}
+
+static void testFixed9RecoveryGuards() {
+    enum class Condition { Unplug, Stop, Warm, NtcFailed, InvalidRdo };
+    for (auto condition : {Condition::Unplug, Condition::Stop, Condition::Warm,
+                           Condition::NtcFailed, Condition::InvalidRdo}) {
+        Harness h;
+        const size_t at = waitForAicl9(h, Fixed9Flow::Stuck);
+        h.runMs(1600, 10);
+        assert(h.sim.aiclAckAt);
+        switch (condition) {
+        case Condition::Unplug: h.sim.setUnplugged(); h.sim.pushPanNotify(); break;
+        case Condition::Stop: erhai_battery_prepare_shutdown(); break;
+        case Condition::Warm: h.sim.usbConnMc = 66000; break;
+        case Condition::NtcFailed: h.sim.battConnErr = -1; break;
+        case Condition::InvalidRdo: h.sim.ucsiRdo = 0; h.sim.pushPanNotify(); break;
+        }
+        h.sim.pushPbmNotify(0x80);
+        h.runMs(24000, 10);
+        assert(h.countSet(PBM_OP_USB_SET, PbmPropOplusRerunAicl, 0, at) == 1);
+        if (condition == Condition::Unplug) {
+            // Ordinary offline release may update the cell's enable.
+            assert(!h.reader.report.usb);
+            h.checkChargeField("rearm9", 0);
+        } else {
+            assert(!h.countSet(PBM_OP_BATTERY_SET, PbmPropOplusChargeEnable, 0, at));
+            if (condition == Condition::Stop) {
+                assert(h.reader.report.stopping && h.reader.report.input.vbus == 5150);
+            } else if (condition == Condition::Warm) {
+                assert(h.reader.report.iclSet == 1500 && h.reader.report.input.limit == 1500);
+            } else if (condition == Condition::InvalidRdo) {
+                assert(!h.reader.report.ucsiValid);
+            }
+            h.checkChargeField("rearm9", 0);
+        }
+    }
+    puts("PASS Fixed9 re-arm cancelled by detach, shutdown, warm connector, missing NTC or invalid contract");
+}
+
+static void testFixed9FailureBoundaries() {
+    for (int fail : {0, 1}) for (bool loss : {false, true}) {
+        Harness h;
+        h.sim.failToggle = fail;
+        h.sim.loseToggleAck = loss;
+        h.sim.bcStatus = 1;
+        const size_t at = waitForAicl9(h, Fixed9Flow::Stuck);
+        h.runMs(120000, 10);
+        h.checkRecovery(1, 1);
+        assert(h.countSet(PBM_OP_USB_SET, PbmPropOplusRerunAicl, 0, at) == 1);
+        assert(h.countSet(PBM_OP_BATTERY_SET, PbmPropOplusChargeEnable, 0, at) == 1);
+        assert(h.countSet(PBM_OP_BATTERY_SET, PbmPropOplusChargeEnable, 1, at) == unsigned(fail));
+        h.checkChargeField(fail ? "on9_rc" : "off9_rc", loss ? -60 : 5);
+    }
+    for (uint8_t bc : {2, 3, 5}) {
+        Harness h;
+        h.sim.bcStatus = bc;
+        h.sim.setFixed9Replay(Fixed9Flow::Stuck);
+        h.runMs(95000, 10);
+        h.checkRecovery(0, 0);
+        h.checkChargeField("bc_raw", bc);
+        assert(!h.reader.report.rearms);
+    }
+    puts("PASS no replay after ambiguous ChgEn ACKs; no stall override on slow or limited supply");
+}
+
+static void testFixed9DetectionGuards() {
+    // The same raw status and a discharging cell do not prove input starvation.
+    // First qualify a working link, then vary one condition before losing input.
+    enum class Condition { Computer, MissingUsbNtc, InvalidRdo, PositiveInput };
+    for (auto condition : {Condition::Computer, Condition::MissingUsbNtc,
+                           Condition::InvalidRdo, Condition::PositiveInput}) {
+        Harness h;
+        if (condition != Condition::Computer) h.sim.setFixed9Replay(Fixed9Flow::Normal);
+        h.runMs(14000, 10);
+        if (condition == Condition::Computer) {
+            assert(erhai_battery_data_allowed() == 1);
+            // An ordinary 5 V AICL action at enumeration is a separate path.
+            assert(h.hasSet(PBM_OP_USB_SET, PbmPropOplusRerunAicl, 0));
+        } else {
+            assert(h.reader.report.ucsiValid && h.reader.report.ucsiObj == 2);
+            assert(h.reader.report.charging && h.reader.report.input.ibus == 2000);
+        }
+        if (condition == Condition::MissingUsbNtc) h.sim.usbConnErr = -1;
+        if (condition == Condition::InvalidRdo) {
+            h.sim.ucsiRdo = 0;
+            h.sim.pushPanNotify();
+            h.runMs(7000, 10);
+            assert(!h.reader.report.ucsiValid);
+        }
+        const size_t start = h.sim.sets.size();
+        h.sim.usb[3] = condition == Condition::PositiveInput ? 500000 : 0;
+        h.sim.batt[0] = 1;
+        h.sim.batt[9] = 1200000;
+        h.sim.pushPbmNotify(0x80);
+        h.runMs(24000, 10);
+        h.checkRecovery(0, 0);
+        assert(!h.countSet(PBM_OP_USB_SET, PbmPropOplusRerunAicl, 0, start));
+        assert(!h.countSet(PBM_OP_BATTERY_SET, PbmPropOplusChargeEnable, 0, start));
+        if (condition == Condition::Computer) {
+            assert(h.sim.sets.size() == start && erhai_battery_data_allowed() == 1);
+        }
+        if (condition == Condition::PositiveInput) {
+            assert(h.reader.report.input.ibus == 500 && h.reader.report.ma < 0 && !h.reader.report.charging);
+        }
+    }
+    puts("PASS Fixed9 no extra action on data port, missing NTC, invalid contract or positive input");
 }
 
 static void testConnectorThermalDeratingAndHotCutoff() {
@@ -813,6 +1137,14 @@ int main() {
     testMacBookBootAndDataPreserve();
     testWallChargerFixed9VAndNetCharging();
     testAdspStallRearmRecovery();
+    testFixed9AiclRestoresInput();
+    testFixed9OneRearm(Fixed9Flow::AfterRearm);
+    testFixed9OneRearm(Fixed9Flow::Stuck);
+    testFixed9AiclFailed(Fixed9Flow::AiclRefused);
+    testFixed9AiclFailed(Fixed9Flow::AiclTimeout);
+    testFixed9RecoveryGuards();
+    testFixed9FailureBoundaries();
+    testFixed9DetectionGuards();
     testConnectorThermalDeratingAndHotCutoff();
     testShutdownRollback9VTo5V();
     testKillSwitchAndCustomCap();
