@@ -720,10 +720,10 @@ extern "C" __attribute__((weak)) int boot_progress_pulse_anchor(uintptr_t,uint64
                          '-Wframe-larger-than=4096',
                          '-Wno-unused-function', '-Wno-unused-variable', '-Wno-unused-but-set-variable')
                 compile_rec(cpp_rec, source, obj, extra=flags)
-                late = out / (source.stem + '.late.o')
+                wifi_late = out / (source.stem + '.late.o')
                 run([objcopy, '--remove-section=__DATA,__mod_init_func',
-                     '--globalize-symbol=__GLOBAL__sub_I_' + source.name, obj, late])
-                obj = late
+                     '--globalize-symbol=__GLOBAL__sub_I_' + source.name, obj, wifi_late])
+                obj = wifi_late
             extra_objs.append(obj)
         print('Erhai Wi-Fi: WCN7860 BSD en0 + Apple80211, 32-bit translated DMA, modem_a FAT + verified ODM read-only fallback')
 
@@ -835,6 +835,8 @@ extern "C" __attribute__((weak)) int boot_progress_pulse_anchor(uintptr_t,uint64
     all_objs = [late, out / 'original-bindings.o', out / 'original-addresses.o',
                 out / 'LegacyDisplayProbe.o', out / 'LegacyDisplaySupport27.o',
                 gop_late, out / 'KeyStoreProbe.o', keyevents_late, *extra_objs]
+    require(all_objs[0].name == 'NativeLegacyDisplay.late.o' and len(all_objs) == len(set(all_objs)),
+            'display archive object list missing NativeLegacyDisplay.late.o or contains duplicates')
 
     # Generate nm-verified arm64e weak default stubs for any optional board/diagnostic/probe symbols
     # referenced by package/ or ShengUfs/NativeHidInput that are not built in this bring-up configuration.
