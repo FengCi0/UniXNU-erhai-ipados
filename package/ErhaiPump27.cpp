@@ -145,7 +145,7 @@ static Snap readSnap() {
     return out;
 }
 
-static alignas(SessionBox) uint8_t sessionStorage[sizeof(SessionBox)];
+alignas(SessionBox) static uint8_t sessionStorage[sizeof(SessionBox)];
 
 struct Driver {
     unsigned mode = 0;
