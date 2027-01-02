@@ -35,6 +35,8 @@ BOARD_BRIDGES = [
     DEVICE / 'package/ErhaiSpeakerBoot.cpp',
     DEVICE / 'package/ErhaiBattery.cpp',
     DEVICE / 'package/ErhaiBattery.h',
+    DEVICE / 'package/ErhaiPump27.cpp',
+    DEVICE / 'package/ErhaiPump27.h',
     DEVICE / 'package/ErhaiUsbControl.cpp',
     DEVICE / 'package/ErhaiUsbProtocol.h',
     DEVICE / 'package/ErhaiUsbSession.h',
@@ -93,6 +95,38 @@ def pump_probe_flags(device: Path, out: Path):
         f'constexpr unsigned pumpAddr={power["charge_pump_addr"]}, switchAddr={pins["usbss_address"]};\n'
         '}\n')
     return ('-DERHAI_PUMP_PROBE_ONLY=1',)
+
+
+def write_pump_board_header(device: Path, out: Path) -> None:
+    board = tomllib.loads((device / 'board.toml').read_text())
+    power = board['power']
+    pins = power['pump_probe']
+    thermistors = {c['name'] for c in board['thermal']['connectors']}
+    require(board['board']['name'] == 'erhai' and board['arch']['page_size'] == 4096
+            and power['charge_pump'] == 'sc8547a' and power['charge_pump_addr'] == 0x6f
+            and power['charge_pump_irq_gpio'] == 163
+            and pins == dict(tlmm=0x0f100000, primary=[206, 207], secondary=[68, 69],
+                             usbss=[44, 45], usbss_address=0x0e)
+            and {'battery-connector', 'usb-connector'} <= thermistors,
+            'unverified OPD2413 charge pump wiring or thermal connectors')
+    (out / 'ErhaiPumpBoard.h').write_text('\n'.join([
+        '// SPDX-License-Identifier: BSD-2-Clause-Patent',
+        '// Generated from board.toml [power], [power.pump_probe] and [thermal].',
+        '#pragma once',
+        '#include <stdint.h>',
+        '#include "PumpSession.h"',
+        'namespace erhaipump {',
+        f'constexpr uint64_t kTlmm = {pins["tlmm"]:#x}ULL;',
+        f'constexpr uint8_t kPumpAddress = {power["charge_pump_addr"]:#x};',
+        f'constexpr unsigned kPumpPins[2][2] = {{{{{pins["primary"][0]}, {pins["primary"][1]}}}, '
+        f'{{{pins["secondary"][0]}, {pins["secondary"][1]}}}}};',
+        f'constexpr unsigned kIrqGpio = {power["charge_pump_irq_gpio"]};',
+        f'constexpr unsigned kUsbssPins[2] = {{{pins["usbss"][0]}, {pins["usbss"][1]}}};',
+        f'constexpr uint8_t kUsbssAddress = {pins["usbss_address"]:#x};',
+        'constexpr Session::Config kSessionConfig = {4850000, 4500000};',
+        'constexpr const char *kConnectors[2] = {"battery-connector", "usb-connector"};',
+        '}', '']))
+
 
 def usb_peer_flags() -> tuple[str, ...]:
     directory = os.environ.get('ERHAI_USB_PEER_DIR')
@@ -644,6 +678,9 @@ extern "C" __attribute__((weak)) int boot_progress_pulse_anchor(uintptr_t,uint64
                                        'Sm8750AudioDevice.cpp')), pkg/'ErhaiSpeakerBoot.cpp', pkg/'ErhaiBattery.cpp']
         if probe:
             sources.append(pkg/'ErhaiPumpProbe.cpp')
+        else:
+            write_pump_board_header(device, out)
+            sources.append(pkg/'ErhaiPump27.cpp')
         bsd = json.loads((root/'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/kern_exec.o.json')
                          .read_text().strip().rstrip(','))
         for source in sources:
@@ -653,9 +690,12 @@ extern "C" __attribute__((weak)) int boot_progress_pulse_anchor(uintptr_t,uint64
                             source, obj, extra=aflags, is_c=True)
             else:
                 probe_flags = probe if source.name in ('ErhaiSpeakerBoot.cpp', 'ErhaiBattery.cpp',
-                                                        'ErhaiPumpProbe.cpp') else ()
+                                                       'ErhaiPumpProbe.cpp') else ()
                 if source.name == 'ErhaiPumpProbe.cpp':
                     probe_flags = (*probe_flags, '-I', str(common/'tlmm'), '-I', str(common/'irq'))
+                elif source.name == 'ErhaiPump27.cpp':
+                    probe_flags = ('-I', str(common/'tlmm'), '-I', str(common/'irq'),
+                                   '-I', str(platform/'power/pump'))
                 compile_rec(cpp_rec, source, obj, extra=('-std=gnu++20', *aflags, *probe_flags))
             if source.name in ('ErhaiAudio.cpp', 'Sm8750AudioDevice.cpp', 'ErhaiBattery.cpp'):
                 dest = out/(source.stem + '.late.o')
@@ -671,7 +711,8 @@ extern "C" __attribute__((weak)) int boot_progress_pulse_anchor(uintptr_t,uint64
                     extra=('-std=gnu++20', '-DERHAI_IPADOS27=1', '-mgeneral-regs-only', '-O2',
                            *pairing, *remote_flags, *(x for path in usb_dirs for x in ('-I', str(path)))))
         extra_objs.append(usb_obj)
-        print('Erhai battery: PMIC OPLUS ChargeModel + UCSI Fixed-9V PD. USB control:', 'paired' if pairing else 'disabled')
+        print('Erhai battery: PMIC OPLUS ChargeModel + dual SC8547A/USBSS pump (SUPERVOOC/PPS/Fixed-9V). USB control:',
+              'paired' if pairing else 'disabled')
 
         # Static WCN. Reuse FatVolume, the SPMI/DRV-2 locks and
         # native UFS reads. modem_a/image/peach is always tried first; only the
@@ -911,7 +952,7 @@ extern "C" __attribute__((weak)) int boot_progress_pulse_anchor(uintptr_t,uint64
         tracked_sources += ['Sm8750Platform/power/'+n for n in
                             ('BatteryWire.h', 'ChargeCell.h', 'ChargeEnvelope.h', 'ChargeFacts.h',
                              'ChargeLevers.h', 'ChargeModel.h', 'ChargePump.h', 'ChargeSupply.h',
-                             'UsbcPan.h', 'Sm8750Power/ChargeContract.h',
+                             'PumpLink.h', 'UsbcPan.h', 'Sm8750Power/ChargeContract.h',
                              'protocol/BatteryBattmgr.h', 'protocol/BatteryText.h')]
         if probe:
             tracked_sources += ['kits/erhai/ErhaiPumpProbe.cpp', 'kits/erhai/ErhaiPumpProbe.h',
@@ -920,6 +961,16 @@ extern "C" __attribute__((weak)) int boot_progress_pulse_anchor(uintptr_t,uint64
                                 'Sm8750Platform/common/irq/Sm8750Irq.h',
                                 'Sm8750Platform/power/pump/PumpRegisters.h',
                                 'Sm8750Platform/power/pump/UsbssSwitch.h']
+        else:
+            tracked_sources += ['kits/erhai/ErhaiPump27.cpp', 'kits/erhai/ErhaiPump27.h',
+                                'Sm8750Platform/common/tlmm/Sm8750TimedI2c.h',
+                                'Sm8750Platform/common/tlmm/Sm8750TlmmPins.h',
+                                'Sm8750Platform/common/tlmm/Sm8750TlmmIrq.h',
+                                'Sm8750Platform/common/irq/Sm8750Irq.h',
+                                'Sm8750Platform/power/pump/PumpSession.h',
+                                'Sm8750Platform/power/pump/PumpRegisters.h',
+                                'Sm8750Platform/power/pump/UsbssSwitch.h',
+                                'Sm8750Platform/power/pump/ErhaiPumpCpuHold.h']
         tracked_sources += ['Sm8750Platform/'+str(p.relative_to(platform)) for p in sources if p.is_relative_to(platform)]
     source_sha256 = {rel: sha(root / rel) for rel in tracked_sources if (root / rel).is_file()}
     (out / 'build-report.json').write_text(json.dumps({

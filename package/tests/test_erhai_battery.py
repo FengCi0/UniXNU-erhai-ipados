@@ -61,6 +61,7 @@ def check_structure():
         assert f'erhai_battery_{name}(' in speaker
     assert 'erhai_charge_snapshot(' in speaker
     assert 'erhai_usb_snapshot(' in speaker and 'erhai_wifi_snapshot(' in speaker
+    assert 'erhai_pump_snapshot(' in speaker
 
     # Single PMIC owner & hardware safety invariants in ErhaiBattery.cpp.
     assert 'sm8750_adsp_channel(' not in battery and 'sm8750_adsp_start(' not in battery
@@ -68,16 +69,19 @@ def check_structure():
     assert 'pagani_bm_init(&battery)' in battery
     assert 'sm8750_contract_allow_firmware_pdos(&contract, 1)' in battery
     assert 'model.otgBoostMa = 0' in battery
-    assert 'f.pump = {}' in battery
-    assert 'leverAllowed(w.lever)' in battery
+    assert 'if (pumpMode == 0u)' in battery and 'f.pump = {};' in battery
+    assert 'erhai_power_pump_sync(' in battery and 'erhai_power_pump_power(' in battery
+    assert 'leverAllowed(w.lever, pumpMode > 0u)' in battery
     assert 'systemWillShutdown(IOOptionBits specifier) override' in battery
     assert 'erhai_battery_prepare_shutdown()' in battery
+    assert 'erhai_pump_prepare_shutdown()' in battery
     for stale in ('ERHAI_BASE5V_TRIAL', 'ERHAI_BUCK5V_TRIAL', 'ERHAI_FIXED_TRIAL', 'ERHAI_PD_TRIAL'):
         assert stale not in battery
 
-    # Display archive builder compiles BatteryBattmgr.c alongside ErhaiBattery.cpp.
+    # Display archive builder compiles BatteryBattmgr.c alongside ErhaiBattery.cpp and ErhaiPump27.cpp.
     assert "platform/'power/protocol/BatteryBattmgr.c'" in builder
     assert "pkg/'ErhaiBattery.cpp'" in builder
+    assert "pkg/'ErhaiPump27.cpp'" in builder
 
 
 def main():
@@ -91,18 +95,30 @@ def main():
     inc = [
         '-I', str(HERE.parent),
         '-I', str(POWER),
+        '-I', str(POWER / 'pump'),
         '-I', str(POWER / 'Sm8750Power'),
         '-I', str(POWER / 'protocol'),
+        '-I', str(PLATFORM / 'common/tlmm'),
+        '-I', str(PLATFORM / 'common/irq'),
         '-I', str(PLATFORM / 'common/include'),
     ]
 
     with TemporaryDirectory() as d:
         tmp = Path(d)
+        # Verify ErhaiPumpBoard.h generation from board.toml.
+        import runpy
+        driver = runpy.run_path(str(ROOT / 'scripts/build-erhai-display-27.py'))
+        driver['write_pump_board_header'](ROOT, tmp)
+        pump_hdr = (tmp / 'ErhaiPumpBoard.h').read_text()
+        assert '0xf100000ULL' in pump_hdr and '0x6f' in pump_hdr and '163' in pump_hdr
+        assert '{{206, 207}, {68, 69}}' in pump_hdr and '{44, 45}' in pump_hdr and '0xe' in pump_hdr
+        assert '{4850000, 4500000}' in pump_hdr
+
         bm_o = tmp / 'BatteryBattmgr.o'
         subprocess.run([*cc, '-std=c11', *flags, '-c', str(POWER / 'protocol/BatteryBattmgr.c'),
                         '-o', str(bm_o)], check=True)
 
-        # 1. Full OPD2413 ErhaiBattery.cpp + BatteryBattmgr.c + ChargeModel + UCSI replay.
+        # 1. Full OPD2413 ErhaiBattery.cpp + BatteryBattmgr.c + ChargeModel + UCSI + PumpLink/PumpSession replay.
         exe = tmp / 'test_erhai_battery'
         subprocess.run([*cxx, '-std=c++20', *flags, *inc,
                         str(HERE / 'test_erhai_battery.cpp'), str(bm_o), '-o', str(exe)], check=True)
@@ -118,7 +134,7 @@ def main():
                             str(src), str(bm_o), '-o', str(out)], check=True)
             subprocess.run([str(out)], check=True, timeout=60)
 
-        # 3. Upstream SM8750 ChargeModel & UCSI contract host tests.
+        # 3. Upstream SM8750 ChargeModel, UCSI contract & SC8547A/USBSS pump host tests.
         pe_o = tmp / 'PortEvents.o'
         subprocess.run([*cc, '-std=c11', *flags, *inc, '-DSM8750_PORT_EVENTS_TEST',
                         '-c', str(POWER / 'Sm8750Power/PortEvents.c'), '-o', str(pe_o)], check=True)
@@ -128,13 +144,17 @@ def main():
             ('contract_init_host', POWER / 'Sm8750Power/tests/contract_init_host.cpp', []),
             ('port_events_host', POWER / 'Sm8750Power/tests/port_events_host.cpp',
              [str(pe_o), '-DSM8750_PORT_EVENTS_TEST']),
+            ('pump_session', POWER / 'pump/tests/session.cpp', ['-UERHAI_IPADOS27']),
+            ('pump_ipad_session', POWER / 'pump/tests/ipad_session.cpp', []),
+            ('pump_irq_pin', POWER / 'pump/tests/irq_pin.cpp', []),
+            ('pump_cpu_hold', POWER / 'pump/tests/cpu_hold.cpp', []),
         ):
             out = tmp / name
             subprocess.run([*cxx, '-std=c++20', *flags, *inc,
                             str(src), *extra, '-o', str(out)], check=True)
             subprocess.run([str(out)], check=True, timeout=60)
 
-    print('PASS test_erhai_battery.py: structural checks + ErhaiBattery replay + 6 upstream SM8750 power suites')
+    print('PASS test_erhai_battery.py: structural checks + ErhaiBattery/PumpLink replay + 10 upstream SM8750 power/pump suites')
 
 
 if __name__ == '__main__':

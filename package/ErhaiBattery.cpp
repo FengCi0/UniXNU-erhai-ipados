@@ -12,9 +12,12 @@
 #include "ChargeContract.h"
 #include "UsbcPan.h"
 #include "ChargeModel.h"
+#include "PumpLink.h"
 #if defined(ERHAI_PUMP_PROBE_ONLY) && !defined(ERHAI_BATTERY_HOST)
 #include "ErhaiPumpProbe.h"
 extern "C" void erhai_pump_probe_once(const erhai_probe::Source *, unsigned);
+#elif !defined(ERHAI_PUMP_PROBE_ONLY) && !defined(ERHAI_BATTERY_HOST)
+#include "ErhaiPump27.h"
 #endif
 
 extern "C" int sm8750_thermal_connector(const char *, int32_t *, uint64_t *);
@@ -24,6 +27,7 @@ extern "C" int sm8750_thermal_connector(const char *, int32_t *, uint64_t *);
 #include <IOKit/IOMessage.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <kern/thread.h>
 #include <libkern/c++/OSNumber.h>
@@ -43,6 +47,7 @@ constexpr uint32_t kPumpSource5VUA = 2000000u;
 constexpr uint32_t kMinConfigInputMa = 500u;
 constexpr uint32_t kMaxConfigInputMa = 3000u;
 constexpr uint32_t kUcsiConnector = ERHAI_UCSI_CONNECTOR;
+constexpr uint64_t kPumpPeriodMs = 250u;
 constexpr int32_t kConnWarmMc = 65000;
 constexpr int32_t kConnHotMc = 80000;
 constexpr int32_t kConnCoolMc = 70000;
@@ -57,9 +62,9 @@ static bool dedicatedAdapter(int adapter) {
     return adapter == 2 || (adapter >= 0x80 && adapter <= 0x82);
 }
 
-// Defense-in-depth allowlist: never emit charge-pump PPS or OTG boost levers
-// from the buck/PD controller.
-static bool leverAllowed(erhaipower::Lever lever) {
+// Defense-in-depth allowlist: permit charge-pump PPS levers only when pumpMode > 0
+// (and never in ERHAI_PUMP_PROBE_ONLY), and always block OTG boost levers.
+static bool leverAllowed(erhaipower::Lever lever, bool allowPump = false) {
     using namespace erhaipower;
     switch (lever) {
     case ChgEn:
@@ -73,6 +78,13 @@ static bool leverAllowed(erhaipower::Lever lever) {
     case Qc:
     case QcDetect:
         return true;
+    case PpsEn:
+    case PpsMv:
+    case PpsMa:
+    case FastAllow:
+    case CpInit:
+    case Mos:
+        return allowPump;
     default:
         return false;
     }
@@ -179,7 +191,52 @@ static uint32_t stopRequested, shutdownSafe;
 static uint32_t workerRunning;
 static uint32_t cfgControlEnabled = 1u;
 static uint32_t cfgMaxInputUA = kDefaultMaxInputUA;
+#ifdef ERHAI_PUMP_PROBE_ONLY
+static uint32_t cfgPumpMode = 0u;
+#else
+static uint32_t cfgPumpMode = 2u;
 #endif
+static IOLock *pumpLinkLock;
+#else
+static uint64_t hostPumpClockMs;
+#endif
+
+struct PumpLinkState {
+    void (*wake)(void *);
+    void *ctx;
+    uint32_t calls;
+    erhaipower::PumpStatus status;
+    bool recheck;
+    erhaipower::PumpFeed feed;
+    uint64_t gaugeAt;
+    erhaipower::PumpPower power;
+};
+static PumpLinkState pumpLink;
+
+static inline void lockPumpLink() {
+#ifndef ERHAI_BATTERY_HOST
+    if (IOLock *l = __atomic_load_n(&pumpLinkLock, __ATOMIC_ACQUIRE)) IOLockLock(l);
+#endif
+}
+static inline void unlockPumpLink() {
+#ifndef ERHAI_BATTERY_HOST
+    if (IOLock *l = __atomic_load_n(&pumpLinkLock, __ATOMIC_ACQUIRE)) IOLockUnlock(l);
+#endif
+}
+static inline uint64_t pumpClockNow() {
+#ifndef ERHAI_BATTERY_HOST
+    return sm8750_adsp_now_ms();
+#else
+    return hostPumpClockMs;
+#endif
+}
+static void wakePump() {
+    __atomic_add_fetch(&pumpLink.calls, 1u, __ATOMIC_SEQ_CST);
+    void (*fn)(void *) = __atomic_load_n(&pumpLink.wake, __ATOMIC_SEQ_CST);
+    void *ctx = __atomic_load_n(&pumpLink.ctx, __ATOMIC_SEQ_CST);
+    if (fn) fn(ctx);
+    __atomic_sub_fetch(&pumpLink.calls, 1u, __ATOMIC_SEQ_CST);
+}
 
 static bool online() { return __atomic_load_n(&linkUp, __ATOMIC_ACQUIRE) != 0; }
 static bool failed() { return __atomic_load_n(&lost, __ATOMIC_ACQUIRE) != 0; }
@@ -331,11 +388,13 @@ struct Reader {
     bool cyclesKnown, authKnown, usbOnlineSeen, sessionReady, wasQuiet;
     bool subscribe, awaitingSubscription, readingPdos, attemptedPdos;
     bool connectorHot, controlEnabled;
+    uint32_t pumpMode;
     uint32_t recoveryGeneration, recoveryErrors, recoveryTimeouts, recoveryDrops;
     uint32_t configuredMaxInputUA;
     uint64_t deadline, refresh, slowRefresh, contractRefresh, relinkAt, relinkMs;
+    uint64_t readAt[PbmFields];
 
-    void init(Sm8750AdspChannel *ch, bool enableControl, uint32_t maxInputUA) {
+    void init(Sm8750AdspChannel *ch, bool enableControl, uint32_t maxInputUA, uint32_t mode = 0u) {
         channel = ch;
         service = nullptr;
         report = {};
@@ -346,7 +405,7 @@ struct Reader {
         model.fixedMv = kDefaultFixedMv;
         model.maxInputUA = maxInputUA;
         model.pumpSourceUA = kPumpSource5VUA;
-        model.otgBoostMa = 0; // OTG boost disabled in iPadOS buck/PD mode
+        model.otgBoostMa = 0; // OTG boost disabled in iPadOS mode
         model.fixed.enabled = enableControl;
         recoveryGeneration = recoveryErrors = recoveryTimeouts = recoveryDrops = 0;
         sessionEpoch = linkGeneration = chargerGeneration = 0;
@@ -357,8 +416,10 @@ struct Reader {
         subscribe = awaitingSubscription = readingPdos = attemptedPdos = false;
         connectorHot = false;
         controlEnabled = enableControl;
+        pumpMode = enableControl ? (mode > 2u ? 2u : mode) : 0u;
         configuredMaxInputUA = maxInputUA;
         deadline = refresh = slowRefresh = contractRefresh = relinkAt = relinkMs = 0;
+        for (uint64_t &t : readAt) t = 0;
         pagani_bm_init(&battery);
         sm8750_contract_init(&contract);
         sm8750_contract_allow_firmware_pdos(&contract, 1);
@@ -385,6 +446,7 @@ struct Reader {
         subscribe = ready;
         awaitingSubscription = readingPdos = attemptedPdos = false;
         deadline = refresh = slowRefresh = contractRefresh = relinkAt = 0;
+        for (uint64_t &t : readAt) t = 0;
         port = {};
         port.enable = ready ? 1u : 0u;
         // Require live OPLUS layout probe on each channel session before any vendor SET.
@@ -463,8 +525,14 @@ struct Reader {
         f.usb.ppsMaxKnown = has(PbmUsbPpsMax);
         f.usb.ppsMaxMa = v[PbmUsbPpsMax] > 0 ? uint32_t(v[PbmUsbPpsMax]) : 0;
 
-        // No I2C charge pump or D+/D- takeover in this buck + Fixed-9V PD driver.
-        f.pump = {};
+        if (pumpMode == 0u) {
+            f.pump = {};
+        } else {
+            lockPumpLink();
+            f.pump = pumpLink.status;
+            unlockPumpLink();
+            if (pumpMode == 1u) f.pump.ready = false;
+        }
 
         f.port.known = sm8750_contract_status_fresh(&c, now) != 0;
         if (f.port.known) {
@@ -524,7 +592,10 @@ struct Reader {
             return;
         }
         if (owner == PBM_OWNER) {
+            const unsigned asked = battery.in_flight ? unsigned(battery.cursor) : unsigned(PbmFields);
             const int res = ::erhai_battery_receive(&battery, f.bytes, f.size);
+            if (asked < PbmFields && (res == PbmAnswer || res == PbmCycleDone) && pagani_bm_has(&battery, asked))
+                readAt[asked] = now;
             if (res == PbmEnabled) awaitingSubscription = false;
             if (res == PbmNotified && contract.stage == Sm8750ContractIdle)
                 sm8750_contract_refresh(&contract);
@@ -579,6 +650,7 @@ struct Reader {
                 w.opcode == a.opcode && w.property == a.property && w.value == m.levers.pending.value;
             if (ours) m.ack(b.last_set_result, now);
             decideAfter = b.cycles_done + (b.refresh_wanted ? 2u : 1u);
+            if (ours || b.refresh_wanted) refresh = now;
         }
         if (!controlEnabled || b.layout != PbmLayoutOplus || b.layout_assumed) return;
         if (m.levers.inFlight || b.queued || b.set_in_flight || readingPdos ||
@@ -610,7 +682,7 @@ struct Reader {
                 return;
             }
 #endif
-            if (!leverAllowed(w.lever)) {
+            if (!leverAllowed(w.lever, pumpMode > 0u)) {
                 m.ack(-1, now);
                 return;
             }
@@ -620,12 +692,55 @@ struct Reader {
         }
     }
 
+    void feedPump(uint64_t now) {
+        using namespace erhaipower;
+        const PbmState &b = battery;
+        const int32_t *v = b.value;
+        auto has = [&](int field) { return pagani_bm_has(&b, field) != 0; };
+        PumpFeed feed{};
+        if (controlEnabled && pumpMode > 0u && sessionReady) {
+            feed.want = model.pumpWant;
+        }
+        feed.gaugeKnown = sessionReady && has(PbmCapacity) && has(PbmVoltage) && has(PbmCurrent) &&
+            has(PbmTemperature) && v[PbmVoltage] > 0 && v[PbmCapacity] >= 0 && v[PbmCapacity] <= 10000 &&
+            v[PbmCurrent] != INT32_MIN;
+        uint64_t at = now;
+        if (feed.gaugeKnown) {
+            const int32_t t = v[PbmTemperature]; // 0.01 C
+            feed.soc = v[PbmCapacity] / 100;
+            feed.temp = t >= 0 ? (t + 5) / 10 : (t - 5) / 10;
+            feed.mv = v[PbmVoltage] / 1000;
+            feed.ma = int32_t(-int64_t(v[PbmCurrent]) / 1000); // firmware reports discharge positive
+            const int gauge[] = {PbmCapacity, PbmVoltage, PbmCurrent, PbmTemperature};
+            for (int g : gauge) {
+                if (readAt[g] && readAt[g] < at) at = readAt[g];
+            }
+        }
+        lockPumpLink();
+        const bool changed = feed.want != pumpLink.feed.want;
+        pumpLink.feed = feed;
+        pumpLink.gaugeAt = at;
+        unlockPumpLink();
+        if (changed) wakePump();
+    }
+
     void publishSample(uint64_t now) {
         Sample sample{};
         const bool supervised = controlEnabled && model.online && model.cell.phase != erhaipower::Cell::Off;
         if (!decode(battery, sample, supervised, supervised && model.full())) {
             if (battery.layout != PbmLayoutUnknown) invalidateService(2, -22);
             return;
+        }
+        if (controlEnabled && pumpMode > 0u && model.online &&
+            (model.supply.path == erhaipower::Supply::Pump || model.supply.path == erhaipower::Supply::Pps)) {
+            lockPumpLink();
+            const erhaipower::PumpPower p = pumpLink.power;
+            unlockPumpLink();
+            if (p.vbusMv > 0 && p.ibusMa > 0) {
+                sample.input.vbus = int(p.vbusMv);
+                sample.input.ibus = int(p.ibusMa);
+                sample.input.mw = int((uint64_t(p.vbusMv) * uint64_t(p.ibusMa)) / 1000ULL);
+            }
         }
         const bool first = !service;
         if (first) {
@@ -744,8 +859,12 @@ struct Reader {
     }
 
     unsigned step(uint64_t now, const Sm8750AdspHealth &h) {
+#ifdef ERHAI_BATTERY_HOST
+        hostPumpClockMs = now;
+#endif
         if (h.version != SM8750_ADSP_HEALTH_VERSION || h.fatal || h.fatal_reports || h.crash[0] || h.stage < 0) {
             if (sessionReady) resetSession(sessionEpoch, linkGeneration, chargerGeneration, false, true);
+            feedPump(now);
             invalidateService(-3, -3);
             syncTelemetry(now);
             __atomic_store_n(&shutdownSafe, 1u, __ATOMIC_RELEASE);
@@ -759,6 +878,7 @@ struct Reader {
             resetSession(curEpoch, h.link_generation, h.charger_generation, up, fwChanged);
         }
         if (!up) {
+            feedPump(now);
             syncTelemetry(now);
             __atomic_store_n(&shutdownSafe, 1u, __ATOMIC_RELEASE);
             return 250;
@@ -806,18 +926,38 @@ struct Reader {
             relinkMs = 0;
         }
 
-        // Run ChargeModel first, then publish IOPMPowerSource & telemetry.
+        // Run ChargeModel first, push pump want/gauge, then publish IOPMPowerSource & telemetry.
         const bool completed = battery.cycles_done != publishedCycles;
         runChargeModel(now);
+        feedPump(now);
         if (completed) {
             publishedCycles = battery.cycles_done;
             publishSample(now);
         }
 
+        erhaipower::PumpStatus curPumpStatus{};
+        bool pumpRecheck = false;
+        if (pumpMode > 0u) {
+            lockPumpLink();
+            curPumpStatus = pumpLink.status;
+            pumpRecheck = pumpLink.recheck;
+            pumpLink.recheck = false;
+            unlockPumpLink();
+        }
+        if (pumpRecheck) refresh = now;
+
+        const bool pumping = (pumpMode > 0u) &&
+            (model.pumpWant.session || model.pumpFirst || model.levers.script.active() ||
+             curPumpStatus.end == erhaipower::PumpStatus::Running ||
+             model.supply.pump.closing || model.supply.ppsDirty);
+
         const bool stopping = __atomic_load_n(&stopRequested, __ATOMIC_ACQUIRE) != 0;
         const bool rolledBack = !controlEnabled ||
             (!model.supply.raisedPath() && !model.supply.pdoTouched && !model.supply.qcTouched &&
-             !model.supply.iclTouched && !model.levers.inFlight && !battery.queued && !battery.set_in_flight);
+             !model.supply.iclTouched && !model.supply.pump.open && !model.supply.pump.closing &&
+             !model.supply.ppsDirty && !model.levers.script.active() &&
+             curPumpStatus.end != erhaipower::PumpStatus::Running &&
+             !model.levers.inFlight && !battery.queued && !battery.set_in_flight);
         __atomic_store_n(&shutdownSafe, (stopping && rolledBack) ? 1u : 0u, __ATOMIC_RELEASE);
 
         // Pump outbound PMIC GLINK traffic (serialized per sub-owner).
@@ -849,15 +989,18 @@ struct Reader {
         const bool idleCycle = battery.cursor == 0xffu;
         const bool needInitial = idleCycle && (battery.layout == PbmLayoutUnknown ||
             !pagani_bm_has(&battery, PbmDesign) || !pagani_bm_has(&battery, PbmFull));
+        const bool needPostSet = controlEnabled && (battery.cycles_done < decideAfter) && idleCycle &&
+            !pagani_bm_busy(&battery) && !battery.queued;
         const bool needRollback = stopping && !rolledBack && idleCycle &&
             !pagani_bm_busy(&battery) && !battery.queued;
-        if (now >= refresh || needInitial || needRollback) {
+        if (now >= refresh || needInitial || needPostSet || needRollback) {
             const bool slow = now >= slowRefresh || battery.layout == PbmLayoutUnknown ||
                 !pagani_bm_has(&battery, PbmDesign) || !pagani_bm_has(&battery, PbmFull) || !cyclesKnown;
             pagani_bm_refresh(&battery, slow ? 1 : 0);
             const bool usbOn = pagani_bm_has(&battery, PbmUsbOnline) && battery.value[PbmUsbOnline] != 0;
             const erhaipower::Facts curFacts = buildFacts(now);
             const uint64_t period = (stopping && !rolledBack) ? 250 :
+                pumping ? kPumpPeriodMs :
                 (model.rising(curFacts) || model.fixed.sampling()) ? 1000 :
                 usbOn ? erhaipower::cellPeriodMs : 5000;
             refresh = now + period;
@@ -900,7 +1043,7 @@ struct Reader {
         const bool busy = pagani_bm_busy(&battery) || readingPdos || contract.in_flight || port.in_flight;
         if (stopping && !rolledBack) return busy ? 2 : 10;
         if (busy) return 5;
-        if (contract.stage != Sm8750ContractIdle) return 25;
+        if (pumping || contract.stage != Sm8750ContractIdle) return 25;
         return 150;
     }
 };
@@ -927,7 +1070,8 @@ static void worker(void *context, wait_result_t) {
     Reader reader;
     reader.init(static_cast<Sm8750AdspChannel *>(context),
                 __atomic_load_n(&cfgControlEnabled, __ATOMIC_ACQUIRE) != 0,
-                __atomic_load_n(&cfgMaxInputUA, __ATOMIC_ACQUIRE));
+                __atomic_load_n(&cfgMaxInputUA, __ATOMIC_ACQUIRE),
+                __atomic_load_n(&cfgPumpMode, __ATOMIC_ACQUIRE));
     if (!registerBattery()) {
         reader.invalidateService(-2, -2);
         record(reader.report);
@@ -967,10 +1111,54 @@ static void worker(void *context, wait_result_t) {
 #endif
 } // namespace erhai_battery
 
+#ifndef ERHAI_PUMP_PROBE_ONLY
+extern "C" bool erhai_power_pump_attach(void (*wake)(void *ctx), void *ctx) {
+    if (!wake || __atomic_load_n(&erhai_battery::pumpLink.wake, __ATOMIC_SEQ_CST)) return false;
+    __atomic_store_n(&erhai_battery::pumpLink.ctx, ctx, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&erhai_battery::pumpLink.wake, wake, __ATOMIC_SEQ_CST);
+    return true;
+}
+
+extern "C" void erhai_power_pump_detach(void) {
+    __atomic_store_n(&erhai_battery::pumpLink.wake, nullptr, __ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&erhai_battery::pumpLink.calls, __ATOMIC_SEQ_CST)) {
+#ifndef ERHAI_BATTERY_HOST
+        IODelay(10);
+#endif
+    }
+}
+
+extern "C" void erhai_power_pump_sync(const erhaipower::PumpStatus *status, bool recheck,
+                                      erhaipower::PumpFeed *out) {
+    *out = {};
+    out->gaugeAgeMs = UINT32_MAX;
+    if (!status) return;
+    const uint64_t now = erhai_battery::pumpClockNow();
+    erhai_battery::lockPumpLink();
+    if (recheck || *status != erhai_battery::pumpLink.status) erhai_battery::pumpLink.recheck = true;
+    erhai_battery::pumpLink.status = *status;
+    *out = erhai_battery::pumpLink.feed;
+    if (out->gaugeKnown) {
+        const uint64_t age = now >= erhai_battery::pumpLink.gaugeAt ? now - erhai_battery::pumpLink.gaugeAt : 0ULL;
+        out->gaugeAgeMs = age < UINT32_MAX ? uint32_t(age) : UINT32_MAX;
+    }
+    erhai_battery::unlockPumpLink();
+}
+
+extern "C" void erhai_power_pump_power(const erhaipower::PumpPower *power) {
+    if (!power) return;
+    erhai_battery::lockPumpLink();
+    erhai_battery::pumpLink.power = *power;
+    erhai_battery::unlockPumpLink();
+}
+#endif
+
 #ifndef ERHAI_BATTERY_HOST
 extern "C" void erhai_battery_start(Sm8750AdspChannel *channel) {
     static unsigned once;
     if (!channel || __atomic_exchange_n(&once, 1u, __ATOMIC_ACQ_REL)) return;
+    IOLock *l = IOLockAlloc();
+    __atomic_store_n(&erhai_battery::pumpLinkLock, l, __ATOMIC_RELEASE);
     uint32_t chargeArg = 1u;
     PE_parse_boot_argn("erhai-charge", &chargeArg, sizeof(chargeArg));
     __atomic_store_n(&erhai_battery::cfgControlEnabled, chargeArg != 0 ? 1u : 0u, __ATOMIC_RELEASE);
@@ -980,9 +1168,22 @@ extern "C" void erhai_battery_start(Sm8750AdspChannel *channel) {
         if (maxMa > erhai_battery::kMaxConfigInputMa) maxMa = erhai_battery::kMaxConfigInputMa;
     }
     __atomic_store_n(&erhai_battery::cfgMaxInputUA, maxMa * 1000u, __ATOMIC_RELEASE);
+#ifdef ERHAI_PUMP_PROBE_ONLY
+    const uint32_t pumpArg = 0u;
+#else
+    uint32_t pumpArg = chargeArg != 0 ? 2u : 0u;
+    if (PE_parse_boot_argn("erhai-pump", &pumpArg, sizeof(pumpArg))) {
+        if (pumpArg > 2u) pumpArg = 2u;
+    }
+    if (!chargeArg) pumpArg = 0u;
+#endif
+    __atomic_store_n(&erhai_battery::cfgPumpMode, pumpArg, __ATOMIC_RELEASE);
     thread_t th = THREAD_NULL;
     if (kernel_thread_start(erhai_battery::worker, channel, &th) == KERN_SUCCESS) {
         thread_deallocate(th);
+#ifndef ERHAI_PUMP_PROBE_ONLY
+        if (pumpArg > 0u) erhai_pump_start(pumpArg);
+#endif
     } else {
         erhai_battery::Report r{};
         r.stage = r.error = -1;
@@ -1019,11 +1220,15 @@ extern "C" void erhai_battery_receive(const uint8_t *bytes, uint32_t length) {
 extern "C" void erhai_battery_prepare_shutdown(void) {
     __atomic_store_n(&erhai_battery::stopRequested, 1u, __ATOMIC_RELEASE);
 #ifndef ERHAI_BATTERY_HOST
-    if (!__atomic_load_n(&erhai_battery::workerRunning, __ATOMIC_ACQUIRE)) return;
-    for (unsigned i = 0; i < 120; ++i) {
-        if (__atomic_load_n(&erhai_battery::shutdownSafe, __ATOMIC_ACQUIRE)) return;
-        IOSleep(25);
+    if (__atomic_load_n(&erhai_battery::workerRunning, __ATOMIC_ACQUIRE)) {
+        for (unsigned i = 0; i < 120; ++i) {
+            if (__atomic_load_n(&erhai_battery::shutdownSafe, __ATOMIC_ACQUIRE)) break;
+            IOSleep(25);
+        }
     }
+#ifndef ERHAI_PUMP_PROBE_ONLY
+    erhai_pump_prepare_shutdown();
+#endif
 #endif
 }
 

@@ -71,6 +71,7 @@ struct IOPMPowerSource : IOService {
 };
 
 #include "ErhaiBattery.cpp"
+#include "PumpSession.h"
 
 using namespace erhai_battery;
 
@@ -101,6 +102,10 @@ struct Opd2413Sim {
     bool dropSetNotify = false;
     bool dropUcsi = false;
     bool layoutObservedOplus = false;
+    bool allowPumpWrites = false;
+    uint32_t ppsVoltMv = 0;
+    uint32_t ppsCurrMa = 0;
+    uint32_t ppsEnabled = 0;
 
     // Simulated UCSI 1.1 PPM (exact OPD2413 bmOptionalFeatures = 0).
     enum class SourceKind { None, MacBook, OnePlus100W } source = SourceKind::MacBook;
@@ -257,15 +262,18 @@ struct Opd2413Sim {
     }
 
     void checkSafetyAllowlist(uint32_t op, uint32_t prop) {
-        // Hard safety invariant: this iPadOS driver must NEVER send PPS pump or OTG boost writes.
+        // Hard safety invariant: OTG boost writes are ALWAYS forbidden; PPS pump
+        // writes are only permitted when pumpMode > 0.
         if (op == PBM_OP_USB_SET) {
-            assert(prop != PbmPropOplusPpsVolt && prop != PbmPropOplusPpsCurr &&
-                   prop != PbmPropOplusPpsMosCtrl && prop != PbmPropOplusPpsCpModeInit &&
-                   prop != PbmPropOplusPpsEnable && prop != PbmPropOplusOtgApEnable &&
-                   prop != PbmPropOplusOtgSwitch && prop != PbmPropOplusOtgVbus &&
-                   prop != PbmPropOplusOtgCurrent);
+            assert(prop != PbmPropOplusOtgApEnable && prop != PbmPropOplusOtgSwitch &&
+                   prop != PbmPropOplusOtgVbus && prop != PbmPropOplusOtgCurrent);
+            if (!allowPumpWrites) {
+                assert(prop != PbmPropOplusPpsVolt && prop != PbmPropOplusPpsCurr &&
+                       prop != PbmPropOplusPpsMosCtrl && prop != PbmPropOplusPpsCpModeInit &&
+                       prop != PbmPropOplusPpsEnable);
+            }
         }
-        if (op == PBM_OP_BATTERY_SET) {
+        if (op == PBM_OP_BATTERY_SET && !allowPumpWrites) {
             assert(prop != PbmPropOplusFastchgAllow);
         }
     }
@@ -517,6 +525,18 @@ struct Opd2413Sim {
                 } else if (op == PBM_OP_USB_SET) {
                     if (prop == PbmPropUsbInputLimit) {
                         usb[5] = int32_t(val);
+                    } else if (prop == PbmPropOplusPpsVolt) {
+                        ppsVoltMv = val;
+                        usb[1] = int32_t(val) * 1000;
+                    } else if (prop == PbmPropOplusPpsCurr) {
+                        ppsCurrMa = val;
+                    } else if (prop == PbmPropOplusPpsEnable) {
+                        ppsEnabled = val;
+                        if (!val) {
+                            ppsVoltMv = ppsCurrMa = 0;
+                            usb[1] = 5150000;
+                            ucsiRdo = 0x1304b12cu;
+                        }
                     }
                 }
                 recomputeElectrical();
@@ -555,10 +575,13 @@ struct Harness {
     Sm8750AdspHealth health{};
     Reader reader{};
 
-    explicit Harness(bool enableControl = true, uint32_t maxInputUA = kDefaultMaxInputUA) {
+    explicit Harness(bool enableControl = true, uint32_t maxInputUA = kDefaultMaxInputUA, uint32_t pumpMode = 0u) {
         gSim = &sim;
+        sim.allowPumpWrites = (pumpMode > 0u);
         inbox.clear();
         published = {};
+        pumpLink = {};
+        hostPumpClockMs = 0;
         __atomic_store_n(&linkUp, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&lost, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&linkEpoch, 0u, __ATOMIC_RELEASE);
@@ -570,7 +593,7 @@ struct Harness {
         health.link_generation = 1;
         health.charger_generation = 1;
         health.charger_pd = kPdUp;
-        reader.init(&gPmic, enableControl, maxInputUA);
+        reader.init(&gPmic, enableControl, maxInputUA, pumpMode);
         erhai_battery_link(1);
     }
 
@@ -1132,6 +1155,332 @@ static void testFaultsQuietRelinkAndMalformedFrames() {
     puts("PASS Malformed frames, quiet pause/wake, link/ADSP reset, UCSI quarantine relink, ADSP fatal");
 }
 
+static void testPumpLinkPpsAndSupervoocEndToEnd() {
+    using namespace erhaipower;
+    using namespace erhaipump;
+
+    // Hard allowlist checks: OTG levers are NEVER allowed even when pumpMode > 0,
+    // and PPS levers are forbidden when pumpMode == 0.
+    assert(!leverAllowed(OtgAp, true) && !leverAllowed(OtgSwitch, true) &&
+           !leverAllowed(OtgMa, true) && !leverAllowed(OtgVbus, true));
+    assert(!leverAllowed(PpsEn, false) && !leverAllowed(PpsMv, false) &&
+           !leverAllowed(PpsMa, false) && !leverAllowed(FastAllow, false) &&
+           !leverAllowed(CpInit, false) && !leverAllowed(Mos, false));
+    assert(leverAllowed(PpsEn, true) && leverAllowed(PpsMv, true) &&
+           leverAllowed(PpsMa, true) && leverAllowed(FastAllow, true) &&
+           leverAllowed(CpInit, true) && leverAllowed(Mos, true));
+
+    struct Sc8547aChip {
+        uint8_t r[0x40] = {};
+        int vbusMv = 5150, vbatMv = 3850, ibusMa = 0, tdieDc = 300;
+        void initV5RealSilicon(bool secondary) {
+            // Exact OPD2413 v5 live silicon readback:
+            // main=36bf0100501b2004e0100000045003020060
+            // sub =36bf0100501b2001e0100000005003020060
+            memset(r, 0, sizeof(r));
+            r[0x00] = 0x36; r[0x01] = 0xbf; r[0x02] = 0x01; r[0x03] = 0x00;
+            r[0x04] = 0x50; r[0x05] = 0x1b; r[0x06] = 0x20; r[0x07] = secondary ? 0x01 : 0x04;
+            r[0x08] = 0xe0; r[0x09] = 0x10; r[0x0c] = secondary ? 0x00 : 0x04;
+            r[0x0d] = 0x50; r[0x0e] = 0x03; r[0x10] = 0x02; r[0x11] = 0x00;
+            r[0x36] = 0x67; r[0x3a] = 0x60;
+        }
+        bool on() const { return (r[sc8547a::kChgCtrl] & sc8547a::kChgEn) != 0; }
+        void encodeAdc(const sc8547a::Adc &a, int value) {
+            const uint32_t raw = value > 0 ? uint32_t((uint64_t(value) * a.den) / a.num) : 0u;
+            r[a.reg] = uint8_t((raw >> 8) & a.highMask);
+            r[a.reg + 1] = uint8_t(raw & 0xffu);
+        }
+        void refreshAdc() {
+            r[sc8547a::kConverterStatus] = on() ? sc8547a::kSwitching : 0x20u;
+            encodeAdc(sc8547a::kVbus, vbusMv);
+            encodeAdc(sc8547a::kVbat, vbatMv);
+            const uint32_t vsysRaw = uint32_t(((vbatMv + 40) * 100) / 125);
+            r[sc8547a::kVsys] = uint8_t((vsysRaw >> 8) & 0xffu);
+            r[sc8547a::kVsys + 1] = uint8_t(vsysRaw & 0xffu);
+            encodeAdc(sc8547a::kIbus, on() ? ibusMa : 0);
+            encodeAdc(sc8547a::kTdie, tdieDc);
+        }
+    };
+
+    struct PumpCouple {
+        Harness *h = nullptr;
+        Sc8547aChip chips[2]{};
+        bool dpdmPump = false;
+        unsigned dpdmRoutes = 0;
+        unsigned wakeCount = 0;
+        uint32_t rng = 0x24926u;
+        PumpStatus status{};
+        Session *session = nullptr;
+        uint64_t nextStepAt = 0;
+        bool stepDue = true;
+
+        static void onWake(void *ctx) {
+            auto *self = static_cast<PumpCouple *>(ctx);
+            ++self->wakeCount;
+            self->stepDue = true;
+        }
+
+        Hardware hw() {
+            return {this,
+                [](void *ctx, unsigned chip, uint8_t reg, uint8_t *val) {
+                    auto *self = static_cast<PumpCouple *>(ctx);
+                    auto &c = self->chips[chip & 1u];
+                    c.refreshAdc();
+                    *val = reg < sizeof(c.r) ? c.r[reg] : 0u;
+                    return 0;
+                },
+                [](void *ctx, unsigned chip, uint8_t reg, uint8_t val) {
+                    auto *self = static_cast<PumpCouple *>(ctx);
+                    auto &c = self->chips[chip & 1u];
+                    if (reg == sc8547a::kChgCtrl && (val & sc8547a::kRegReset)) {
+                        c.initV5RealSilicon((chip & 1u) != 0);
+                        return 0;
+                    }
+                    if (reg < sizeof(c.r)) c.r[reg] = val;
+                    return 0;
+                },
+                [](void *ctx, unsigned chip, uint8_t reg, uint16_t *val) {
+                    auto *self = static_cast<PumpCouple *>(ctx);
+                    auto &c = self->chips[chip & 1u];
+                    c.refreshAdc();
+                    const uint8_t lo = reg < sizeof(c.r) ? c.r[reg] : 0u;
+                    const uint8_t hi = (reg + 1u) < sizeof(c.r) ? c.r[reg + 1u] : 0u;
+                    *val = uint16_t(lo | (uint16_t(hi) << 8));
+                    return 0;
+                },
+                [](void *ctx, unsigned chip, uint8_t reg, uint16_t val) {
+                    auto *self = static_cast<PumpCouple *>(ctx);
+                    auto &c = self->chips[chip & 1u];
+                    if (reg < sizeof(c.r)) c.r[reg] = uint8_t(val & 0xffu);
+                    if (reg + 1u < sizeof(c.r)) c.r[reg + 1u] = uint8_t(val >> 8);
+                    return 0;
+                },
+                [](void *ctx, bool pump) {
+                    auto *self = static_cast<PumpCouple *>(ctx);
+                    self->dpdmPump = pump;
+                    ++self->dpdmRoutes;
+                    return 0;
+                },
+                [](void *ctx, unsigned which, int *mc) {
+                    auto *self = static_cast<PumpCouple *>(ctx);
+                    *mc = which == 0 ? self->h->sim.battConnMc : self->h->sim.usbConnMc;
+                    return 0;
+                },
+                [](void *ctx) { return static_cast<PumpCouple *>(ctx)->h->sim.now; },
+                [](void *ctx) {
+                    auto *self = static_cast<PumpCouple *>(ctx);
+                    self->rng = self->rng * 1664525u + 1013904223u;
+                    return uint16_t(self->rng >> 16);
+                }};
+        }
+
+        void start(Harness &harness, bool irq, bool sw) {
+            h = &harness;
+            chips[0].initV5RealSilicon(false);
+            chips[1].initV5RealSilicon(true);
+            session = new Session(hw(), {4850000u, 4500000u});
+            const bool ready = session->probe(irq, sw);
+            assert(ready == (irq && sw));
+            status = session->step(Input{}).status;
+            status.ready = ready;
+            assert(status.ppsReady);
+            assert(erhai_power_pump_attach(onWake, this));
+            PumpFeed feed{};
+            erhai_power_pump_sync(&status, true, &feed);
+            stepDue = true;
+        }
+
+        ~PumpCouple() {
+            erhai_power_pump_detach();
+            delete session;
+        }
+
+        void stepPump() {
+            PumpFeed feed{};
+            erhai_power_pump_sync(&status, false, &feed);
+            if (!stepDue && (!nextStepAt || h->sim.now < nextStepAt)) return;
+            Input in{};
+            in.want = feed.want;
+            in.gauge = {feed.gaugeKnown, feed.soc, feed.temp, feed.mv, feed.ma, feed.gaugeAgeMs};
+            const Output out = session->step(in);
+            status = out.status;
+            stepDue = false;
+            nextStepAt = out.nextMs == Session::kIdle ? 0ULL : h->sim.now + out.nextMs;
+            erhai_power_pump_sync(&status, out.recheck, &feed);
+            const uint32_t totIbus = (chips[0].on() ? uint32_t(chips[0].ibusMa) : 0u) +
+                                     (chips[1].on() ? uint32_t(chips[1].ibusMa) : 0u);
+            const PumpPower p = {
+                status.delivering ? uint32_t(chips[0].vbusMv) : 0u,
+                status.delivering ? totIbus : 0u,
+                status.delivering ? session->adapterWatts() : 0u,
+            };
+            erhai_power_pump_power(&p);
+        }
+
+        void advance(uint64_t durationMs, uint64_t dt = 5) {
+            const uint64_t end = h->sim.now + durationMs;
+            while (h->sim.now < end) {
+                if (h->sim.ppsEnabled && h->sim.ppsVoltMv > 0) {
+                    chips[0].vbusMv = chips[1].vbusMv = int(h->sim.ppsVoltMv);
+                    const int split = chips[1].on() ? int(h->sim.ppsCurrMa / 2) : int(h->sim.ppsCurrMa);
+                    chips[0].ibusMa = chips[0].on() ? split : 0;
+                    chips[1].ibusMa = chips[1].on() ? split : 0;
+                }
+                const unsigned wait = h->tick(dt);
+                stepPump();
+                if (!wait) break;
+            }
+        }
+
+        // VOOCPHY frame helper matching PumpSession.h / tests/session.cpp.
+        static uint8_t svoocRx(uint8_t mesg) { return uint8_t((0x04u << 5) | ((mesg & 0xfu) << 1)); }
+        static unsigned logicalWord(uint16_t word) {
+            const unsigned field = (unsigned(word & 3u) << 8) | (word >> 8);
+            unsigned v = 0;
+            for (unsigned k = 0; k < 10; ++k) v |= ((field >> (9 - k)) & 1u) << k;
+            return v;
+        }
+        static unsigned txData(uint16_t word) { return logicalWord(word) >> 3; }
+        static unsigned txMsb(uint16_t word) {
+            unsigned v = 0;
+            for (unsigned k = 0; k < 7; ++k) v |= ((txData(word) >> k) & 1u) << (6 - k);
+            return v;
+        }
+        static uint16_t challengeCode(unsigned id, unsigned tmp) {
+            static const int idL[7] = {6, 4, -1, 0, -1, -1, 2}, idH[7] = {-1, -1, 6, -1, 0, 4, -1};
+            static const int tmpL[7] = {3, -1, 5, -1, -1, 1, -1}, tmpH[7] = {-1, 5, -1, 1, 2, -1, 3};
+            unsigned l = 0, h = 0;
+            for (unsigned k = 0; k < 7; ++k) {
+                if (idL[k] >= 0) l |= ((id >> k) & 1u) << idL[k];
+                if (idH[k] >= 0) h |= ((id >> k) & 1u) << idH[k];
+                if (tmpL[k] >= 0) l |= ((tmp >> k) & 1u) << tmpL[k];
+                if (tmpH[k] >= 0) h |= ((tmp >> k) & 1u) << tmpH[k];
+            }
+            return uint16_t((h << 9) | (l << 1));
+        }
+        uint16_t sendVoocFrame(uint8_t rxByte) {
+            chips[0].r[0x2e] = rxByte;
+            chips[0].r[0x2f] = 0x02u;
+            if (session->irq(h->sim.now)) {
+                stepDue = true;
+                stepPump();
+            }
+            const uint16_t reply = uint16_t(chips[0].r[0x2c] | (uint16_t(chips[0].r[0x2d]) << 8));
+            advance(20, 5);
+            return reply;
+        }
+        void flowVooc(uint64_t ms) {
+            for (uint64_t t = 0; t < ms; t += 50) {
+                chips[0].r[0x2e] = svoocRx(1); // GetBattVol
+                chips[0].r[0x2f] = 0x02u;
+                if (session->irq(h->sim.now)) {
+                    stepDue = true;
+                    stepPump();
+                }
+                advance(50, 5);
+            }
+        }
+    };
+
+    // 1. PPS-only mode (erhai-pump=1): NO D+/D- switch, NO IRQ, real USB36=3250 mA + PDO6=c1a4213c.
+    {
+        Harness h(/*enableControl=*/true, kDefaultMaxInputUA, /*pumpMode=*/1u);
+        h.sim.setOnePlus100W();
+        h.sim.batt[4] = 3500;       // 35% SOC
+        h.sim.batt[7] = 3850000;    // 3.85 V cell
+        h.sim.batt[12] = 2900;      // 29.0 C
+        h.sim.usb[36] = 3250;       // exact measured OPD2413 USB prop 36
+        PumpCouple pc;
+        pc.start(h, /*irq=*/false, /*sw=*/false);
+        pc.advance(12000, 5);
+
+        assert(h.reader.model.supply.path == Supply::Pps);
+        assert(pc.status.delivering && pc.chips[0].on());
+        assert(pc.dpdmRoutes == 0 && !pc.dpdmPump);
+        assert(h.hasSet(PBM_OP_USB_SET, PbmPropOplusPpsEnable, 1u));
+        assert(h.sim.ppsVoltMv >= 7500 && h.sim.ppsVoltMv <= 10500);
+        assert(h.sim.ppsCurrMa > 0 && h.sim.ppsCurrMa <= 3000);
+        assert(h.reader.report.input.mw >= 20000);
+
+        // Clean shutdown rollback: turns off SC8547A, reverts PPS, drops to 5 V.
+        const size_t shutBase = h.sim.sets.size();
+        erhai_battery_prepare_shutdown();
+        for (unsigned i = 0; i < 1200 && !__atomic_load_n(&shutdownSafe, __ATOMIC_ACQUIRE); ++i)
+            pc.advance(5, 5);
+        assert(__atomic_load_n(&shutdownSafe, __ATOMIC_ACQUIRE) == 1);
+        assert(!pc.chips[0].on() && !pc.chips[1].on());
+        assert(h.findSet(PBM_OP_USB_SET, PbmPropOplusPpsEnable, 0u, shutBase) >= 0);
+        assert(pc.dpdmRoutes == 0);
+        puts("PASS End-to-end PumpLink PPS 2:1 (pumpMode=1, USB36=3250, 0 D+/D- writes, clean shutdown)");
+    }
+
+    // 2. Full mode (erhai-pump=2): SUPERVOOC 67 W dual SC8547A + WCD939x D+/D- + clean shutdown.
+    {
+        Harness h(/*enableControl=*/true, kDefaultMaxInputUA, /*pumpMode=*/2u);
+        h.sim.setOnePlus100W();
+        h.sim.batt[4] = 3500;       // 35% SOC (full 67 W OPD2413 envelope)
+        h.sim.batt[7] = 3850000;
+        h.sim.batt[12] = 2900;
+        h.sim.usb[36] = 3250;
+        PumpCouple pc;
+        pc.start(h, /*irq=*/true, /*sw=*/true);
+
+        // Wait until ChargeModel opens SUPERVOOC and Session routes D+/D- to pump and arms PHY.
+        for (unsigned i = 0; i < 1000 && !pc.dpdmPump; ++i) pc.advance(5, 5);
+        assert(pc.dpdmPump && h.reader.model.supply.path == Supply::Pump);
+        pc.advance(20, 5);
+
+        // Full SUPERVOOC handshake for OnePlus 100 W adapter (model 0x6c -> OPD2413 67 W code 61).
+        assert(pc.sendVoocFrame(0xa8) == 0x3002);
+        const unsigned id = PumpCouple::txData(pc.sendVoocFrame(PumpCouple::svoocRx(0x0c))); // Ident
+        const unsigned tmp = PumpCouple::txData(pc.sendVoocFrame(PumpCouple::svoocRx(0)));
+        const uint16_t code = PumpCouple::challengeCode(id, tmp);
+        for (int shift = 12; shift >= 0; shift -= 4)
+            pc.sendVoocFrame(PumpCouple::svoocRx(uint8_t((code >> shift) & 0xfu)));
+        pc.sendVoocFrame(PumpCouple::svoocRx(5));     // TellModel
+        pc.sendVoocFrame(PumpCouple::svoocRx(0x6u));
+        pc.sendVoocFrame(PumpCouple::svoocRx(0xcu));
+        pc.flowVooc(300);
+        assert(pc.status.responded && pc.status.delivering && pc.session->model() == 0x6c);
+
+        // Curve negotiation -> buck ICL=0 ack -> AskFastchg -> IsVbusOk -> AskCurrent (code 61 = 6.1 A / 67 W) -> dual pumps ON!
+        pc.sendVoocFrame(PumpCouple::svoocRx(0x0d));  // AskBatModel
+        for (int i = 0; i < 6; ++i) pc.sendVoocFrame(PumpCouple::svoocRx(0));
+        pc.flowVooc(600);
+        assert((PumpCouple::txData(pc.sendVoocFrame(PumpCouple::svoocRx(4))) & 1u) != 0); // AskFastchg
+        pc.chips[0].vbusMv = pc.chips[1].vbusMv = 2 * pc.chips[0].vbatMv + 150;
+        pc.chips[0].ibusMa = pc.chips[1].ibusMa = 3000;
+        pc.sendVoocFrame(PumpCouple::svoocRx(2));     // IsVbusOk -> primary CHG_EN=1
+        assert(pc.chips[0].on());
+        assert(PumpCouple::txMsb(pc.sendVoocFrame(PumpCouple::svoocRx(3))) == 61u); // AskCurrent -> 6.1 A / 67 W
+        pc.flowVooc(800);
+        assert(pc.chips[1].on()); // secondary SC8547A engaged!
+        assert(h.reader.report.input.mw >= 45000);
+
+        // Clean shutdown rollback restores WCD939x D+/D- to SoC and turns off both pumps.
+        erhai_battery_prepare_shutdown();
+        for (unsigned i = 0; i < 1200 && !__atomic_load_n(&shutdownSafe, __ATOMIC_ACQUIRE); ++i)
+            pc.advance(5, 5);
+        assert(__atomic_load_n(&shutdownSafe, __ATOMIC_ACQUIRE) == 1);
+        assert(!pc.dpdmPump && !pc.chips[0].on() && !pc.chips[1].on());
+        puts("PASS End-to-end PumpLink SUPERVOOC 67 W (dual SC8547A + WCD939x D+/D- + code 61 + clean SoC restore)");
+    }
+
+    // 3. MacBook USB-C (SDP computer port) under pumpMode=2: NEVER opens pump or touches D+/D-.
+    {
+        Harness h(/*enableControl=*/true, kDefaultMaxInputUA, /*pumpMode=*/2u);
+        h.sim.setMacBook();
+        PumpCouple pc;
+        pc.start(h, /*irq=*/true, /*sw=*/true);
+        pc.advance(10000, 10);
+        assert(!h.reader.model.pumpWant.session);
+        assert(!pc.dpdmPump && pc.dpdmRoutes == 0);
+        assert(!pc.chips[0].on() && !pc.chips[1].on());
+        assert(h.reader.report.chargeOnly == false);
+        puts("PASS PumpLink MacBook isolation (SDP computer port, pumpMode=2, 0 D+/D- touches)");
+    }
+}
+
 int main() {
     testOplusReadPdosTrimming();
     testMacBookBootAndDataPreserve();
@@ -1149,6 +1498,7 @@ int main() {
     testShutdownRollback9VTo5V();
     testKillSwitchAndCustomCap();
     testFaultsQuietRelinkAndMalformedFrames();
+    testPumpLinkPpsAndSupervoocEndToEnd();
     puts("ALL ERHAI BATTERY + CHARGING TESTS PASSED");
     return 0;
 }

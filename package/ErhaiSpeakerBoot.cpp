@@ -117,6 +117,8 @@ extern "C" int erhai_wifi_snapshot(char *,unsigned);
 extern "C" int erhai_usb_snapshot(char *,unsigned);
 #if ERHAI_PUMP_PROBE_ONLY
 extern "C" int erhai_pump_probe_snapshot(char *,unsigned);
+#else
+extern "C" int erhai_pump_snapshot(char *,unsigned);
 #endif
 static int compactExtras(char *dst,unsigned bytes) {
     // Wi-Fi may append several more rows following a firmware fault.
@@ -128,6 +130,8 @@ static int compactExtras(char *dst,unsigned bytes) {
 #if ERHAI_PUMP_PROBE_ONLY
     // The immutable diagnostic snapshot is last and cannot displace WLAN.
     if (unsigned(n)<bytes) n+=erhai_pump_probe_snapshot(dst+n,bytes-unsigned(n));
+#else
+    if (unsigned(n)<bytes) n+=erhai_pump_snapshot(dst+n,bytes-unsigned(n));
 #endif
     return n;
 }
