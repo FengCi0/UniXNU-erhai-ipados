@@ -665,6 +665,14 @@ charge_pump = "sc8547a"
 charge_pump_addr = 0x6f
 charge_pump_irq_gpio = 163
 
+# OPD2413 C.34. SDA first. Addressing only, no enable or routing policy.
+[power.pump_probe]
+tlmm = 0x0f100000
+primary = [206, 207]
+secondary = [68, 69]
+usbss = [44, 45]
+usbss_address = 0x0e
+
 [video]
 carveout_base = 0x9c300000
 carveout_size = 0x800000

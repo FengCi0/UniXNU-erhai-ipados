@@ -115,13 +115,21 @@ extern "C" void erhai_adsp_publish_irq(bool attached,uint32_t spi) {
 // Only numeric counters are copied. No PCM, extra polling or MMIO here.
 extern "C" int erhai_wifi_snapshot(char *,unsigned);
 extern "C" int erhai_usb_snapshot(char *,unsigned);
+#if ERHAI_PUMP_PROBE_ONLY
+extern "C" int erhai_pump_probe_snapshot(char *,unsigned);
+#endif
 static int compactExtras(char *dst,unsigned bytes) {
     // Wi-Fi may append several more rows following a firmware fault.
     if (!dst || !bytes) return 0;
     int n=erhai_battery_snapshot(dst,bytes);
     n+=erhai_charge_snapshot(dst+n,bytes-unsigned(n));
     n+=erhai_usb_snapshot(dst+n,bytes-unsigned(n));
-    return n+erhai_wifi_snapshot(dst+n,bytes-unsigned(n));
+    n+=erhai_wifi_snapshot(dst+n,bytes-unsigned(n));
+#if ERHAI_PUMP_PROBE_ONLY
+    // The immutable diagnostic snapshot is last and cannot displace WLAN.
+    if (unsigned(n)<bytes) n+=erhai_pump_probe_snapshot(dst+n,bytes-unsigned(n));
+#endif
+    return n;
 }
 extern "C" int erhai_speaker_snapshot(char *dst,unsigned bytes) {
     using namespace erhai_sound;

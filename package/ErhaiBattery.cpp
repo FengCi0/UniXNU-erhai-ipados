@@ -12,6 +12,10 @@
 #include "ChargeContract.h"
 #include "UsbcPan.h"
 #include "ChargeModel.h"
+#if defined(ERHAI_PUMP_PROBE_ONLY) && !defined(ERHAI_BATTERY_HOST)
+#include "ErhaiPumpProbe.h"
+extern "C" void erhai_pump_probe_once(const erhai_probe::Source *, unsigned);
+#endif
 
 extern "C" int sm8750_thermal_connector(const char *, int32_t *, uint64_t *);
 
@@ -597,6 +601,15 @@ struct Reader {
             refresh = now + 1000;
         }
         if (w.valid) {
+#ifdef ERHAI_PUMP_PROBE_ONLY
+            // The observer has no reason to initiate a QC handshake or
+            // negotiate a higher input, even if the cable changes mid-boot.
+            if (w.lever == erhaipower::QcDetect || w.lever == erhaipower::Qc ||
+                (w.lever == erhaipower::Pdo && w.value != 5000)) {
+                m.ack(-1,now);
+                return;
+            }
+#endif
             if (!leverAllowed(w.lever)) {
                 m.ack(-1, now);
                 return;
@@ -927,6 +940,24 @@ static void worker(void *context, wait_result_t) {
         sm8750_adsp_health(&h);
         const unsigned delay = reader.step(sm8750_adsp_now_ms(), h);
         record(reader.report);
+#ifdef ERHAI_PUMP_PROBE_ONLY
+        // One observation on this worker, between completed PMIC transactions.
+        // No extra GLINK commands. Never acquire the pins from the log writer.
+        if (delay == 150 && !__atomic_load_n(&stopRequested, __ATOMIC_ACQUIRE)) {
+            const auto &r = reader.report;
+            const auto &c = reader.contract;
+            const bool stable = online() && !failed() && !h.quiet && r.stage == 3 && r.usb == 1 &&
+                r.input.health == 1 && !r.error && !r.timeout && !r.setsFail && !r.dropped &&
+                !r.connHot && !r.stopping && !reader.model.levers.inFlight && !reader.battery.queued &&
+                !c.connector_event && !c.notify_pending && !c.wanted && !c.quarantined && !c.last_error;
+            erhai_probe::Source src{r.pct, r.temp, r.usbMc, r.battMc, r.input.vbus, r.input.ibus,
+                !r.chargeOnly && (r.input.adapter == 1 || r.input.adapter == 3) &&
+                    r.input.real == r.input.adapter,
+                r.ucsiStatus && r.ucsiConn && r.ucsiSink && !r.ucsiPd, stable,
+                c.generation, reader.sessionEpoch};
+            erhai_pump_probe_once(&src, r.cycles);
+        }
+#endif
         if (!delay) break;
         IOSleep(delay);
     }

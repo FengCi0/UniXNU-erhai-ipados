@@ -67,6 +67,33 @@ def require(v, why):
 def sha(p: Path) -> str:
     return hashlib.sha256(p.read_bytes()).hexdigest()
 
+
+def pump_probe_flags(device: Path, out: Path):
+    mode = os.environ.get('ERHAI_PUMP_PROBE_ONLY', '0')
+    require(mode in ('0', '1'), 'invalid pump probe mode')
+    if mode == '0':
+        return ()
+    require(usb_peer_flags() and os.environ.get('ERHAI_USB_REMOTE', '0') == '0',
+            'the read-only pump probe needs the paired, telemetry-only profile')
+    board = tomllib.loads((device/'board.toml').read_text())
+    power, args = board['power'], board['payload']['kernel_args']
+    pins = power['pump_probe']
+    require(board['board']['name'] == 'erhai' and board['arch']['page_size'] == 4096
+            and power['charge_pump'] == 'sc8547a' and power['charge_pump_addr'] == 0x6f
+            and power['charge_pump_irq_gpio'] == 163 and power['fixed_pd_max_input_ua'] == 2000000
+            and power['fixed_pd_mv'] == 9000 and 'usb=1' in args and 'adsp=2' in args
+            and not any(a.startswith(('erhai-charge', 'data-reset', 'autoreset', 'armcpu-psci-idle')) for a in args)
+            and pins == dict(tlmm=0x0f100000, primary=[206,207], secondary=[68,69],
+                             usbss=[44,45], usbss_address=0x0e), 'unverified OPD2413 probe wiring or power policy')
+    (out/'ErhaiPumpProbeBoard.h').write_text(
+        '#pragma once\nnamespace erhai_probe {\n'
+        f'constexpr unsigned tlmm = {pins["tlmm"]:#x};\n'
+        'constexpr unsigned busPins[3][2] = {' +
+        ','.join('{%d,%d}' % tuple(pins[k]) for k in ('primary','secondary','usbss')) + '};\n'
+        f'constexpr unsigned pumpAddr={power["charge_pump_addr"]}, switchAddr={pins["usbss_address"]};\n'
+        '}\n')
+    return ('-DERHAI_PUMP_PROBE_ONLY=1',)
+
 def usb_peer_flags() -> tuple[str, ...]:
     directory = os.environ.get('ERHAI_USB_PEER_DIR')
     if not directory:
@@ -605,6 +632,7 @@ extern "C" __attribute__((weak)) int boot_progress_pulse_anchor(uintptr_t,uint64
         dirs = [out, audio, reach, sm8750_inc, common/'log', adsp, common/'fat',
                 common/'mdt', common/'scm', common/'smmu', platform/'gpu/Sm8750Gpu/adreno830',
                 platform/'power/protocol', platform/'power']
+        probe = pump_probe_flags(device, out)
         aflags = ('-DERHAI_IPADOS27=1', '-mgeneral-regs-only', '-O2',
                   *(x for path in dirs for x in ('-I', str(path))))
         sources = [*(adsp/n for n in ('Sm8750Adsp.cpp', 'Sm8750AdspFirmware.c', 'QcomGlink.c',
@@ -614,6 +642,8 @@ extern "C" __attribute__((weak)) int boot_progress_pulse_anchor(uintptr_t,uint64
                    *(audio/n for n in ('Aw88261.cpp', 'HardwareJobs.cpp', 'PcmDma.cpp', 'ErhaiAudio.cpp')),
                    *(reach/n for n in ('AudioSequence.c', 'Sm8750Gpr.c', 'Sm8750AudioReach.c',
                                        'Sm8750AudioDevice.cpp')), pkg/'ErhaiSpeakerBoot.cpp', pkg/'ErhaiBattery.cpp']
+        if probe:
+            sources.append(pkg/'ErhaiPumpProbe.cpp')
         bsd = json.loads((root/'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/kern_exec.o.json')
                          .read_text().strip().rstrip(','))
         for source in sources:
@@ -622,7 +652,11 @@ extern "C" __attribute__((weak)) int boot_progress_pulse_anchor(uintptr_t,uint64
                 compile_rec(bsd if source.name == 'Sm8750AdspFirmware.c' else c_rec,
                             source, obj, extra=aflags, is_c=True)
             else:
-                compile_rec(cpp_rec, source, obj, extra=('-std=gnu++20', *aflags))
+                probe_flags = probe if source.name in ('ErhaiSpeakerBoot.cpp', 'ErhaiBattery.cpp',
+                                                        'ErhaiPumpProbe.cpp') else ()
+                if source.name == 'ErhaiPumpProbe.cpp':
+                    probe_flags = (*probe_flags, '-I', str(common/'tlmm'), '-I', str(common/'irq'))
+                compile_rec(cpp_rec, source, obj, extra=('-std=gnu++20', *aflags, *probe_flags))
             if source.name in ('ErhaiAudio.cpp', 'Sm8750AudioDevice.cpp', 'ErhaiBattery.cpp'):
                 dest = out/(source.stem + '.late.o')
                 run([objcopy, '--remove-section=__DATA,__mod_init_func',
@@ -879,6 +913,13 @@ extern "C" __attribute__((weak)) int boot_progress_pulse_anchor(uintptr_t,uint64
                              'ChargeLevers.h', 'ChargeModel.h', 'ChargePump.h', 'ChargeSupply.h',
                              'UsbcPan.h', 'Sm8750Power/ChargeContract.h',
                              'protocol/BatteryBattmgr.h', 'protocol/BatteryText.h')]
+        if probe:
+            tracked_sources += ['kits/erhai/ErhaiPumpProbe.cpp', 'kits/erhai/ErhaiPumpProbe.h',
+                                'Sm8750Platform/common/tlmm/Sm8750TimedI2c.h',
+                                'Sm8750Platform/common/tlmm/Sm8750TlmmPins.h',
+                                'Sm8750Platform/common/irq/Sm8750Irq.h',
+                                'Sm8750Platform/power/pump/PumpRegisters.h',
+                                'Sm8750Platform/power/pump/UsbssSwitch.h']
         tracked_sources += ['Sm8750Platform/'+str(p.relative_to(platform)) for p in sources if p.is_relative_to(platform)]
     source_sha256 = {rel: sha(root / rel) for rel in tracked_sources if (root / rel).is_file()}
     (out / 'build-report.json').write_text(json.dumps({

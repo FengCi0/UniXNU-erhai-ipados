@@ -80,7 +80,39 @@ public:
         return run(address, w, wn, r, rn);
     }
 
+    // A single subaddress followed by a repeated START and read. Never
+    // recover a busy bus, retry a NACK or send a register data byte.
+    int readIdleRegister(uint8_t address, uint8_t reg, uint8_t *r, unsigned n)
+    {
+        if (!r || !n || n > 2 || address < 8 || address >= 0x78) return kI2cIo;
+        return idleTransfer(address, &reg, 1, r, n);
+    }
+
+    // OPD2413 WCD939x USBSS. This restricted call cannot address a pump
+    // or a routing register. No recovery clocks or implicit data retries.
+    int selectUsbssPage(uint8_t page)
+    {
+        if (page != 0 && page != 4) return kI2cIo;
+        const uint8_t command[2] = {0, page};
+        return idleTransfer(0x0e, command, 2, nullptr, 0);
+    }
+
 private:
+    int idleTransfer(uint8_t address, const uint8_t *w, unsigned wn, uint8_t *r, unsigned n)
+    {
+        until(lastStop_ + t_.busFree);
+        if (!io_.readSda(io_.ctx) || !io_.readScl(io_.ctx)) return kI2cBusy;
+        const int e = transfer(address, w, wn, r, n, true);
+        if (e == kI2cBusy) {
+            io_.sda(io_.ctx, true);
+            io_.scl(io_.ctx, true);
+            return e;
+        }
+        stop();
+        if (!e && (!io_.readSda(io_.ctx) || !io_.readScl(io_.ctx))) return kI2cBusy;
+        return e;
+    }
+
     static uint64_t later(uint64_t a, uint64_t b) { return a > b ? a : b; }
     void until(uint64_t deadline)
     {
@@ -93,18 +125,18 @@ private:
         stop();
         return result;
     }
-    int transfer(uint8_t address, const uint8_t *w, unsigned wn, uint8_t *r, unsigned rn)
+    int transfer(uint8_t address, const uint8_t *w, unsigned wn, uint8_t *r, unsigned rn, bool arbitrate = false)
     {
         int e = 0;
         if (wn || !rn) {
             if (!start(false)) return kI2cBusy;
-            if (!writeByte(uint8_t(address << 1), &e)) return e ? e : kI2cNxio;
+            if (!writeByte(uint8_t(address << 1), &e, arbitrate)) return e ? e : kI2cNxio;
             for (unsigned i = 0; i < wn; ++i)
-                if (!writeByte(w[i], &e)) return e ? e : kI2cIo;
+                if (!writeByte(w[i], &e, arbitrate)) return e ? e : kI2cIo;
         }
         if (!rn) return 0;
         if (!start(wn != 0)) return kI2cBusy;   // a repeated START after the register bytes
-        if (!writeByte(uint8_t(address << 1 | 1), &e)) return e ? e : kI2cNxio;
+        if (!writeByte(uint8_t(address << 1 | 1), &e, arbitrate)) return e ? e : kI2cNxio;
         for (unsigned i = 0; i < rn; ++i)
             if (!readByte(&r[i], i + 1 < rn, &e)) return e;
         return 0;
@@ -159,7 +191,7 @@ private:
         lastStop_ = io_.now(io_.ctx);
     }
     // One bit, SCL low on entry and exit; returns SDA as sampled at the end of the high phase.
-    bool bit(bool release, int *e)
+    bool bit(bool release, int *e, bool arbitrate = false)
     {
         io_.sda(io_.ctx, release);
         const uint64_t set = io_.now(io_.ctx);
@@ -170,14 +202,20 @@ private:
         }
         until(lastRise_ + t_.high);
         const bool level = io_.readSda(io_.ctx);
+        // A low SDA while transmitting one belongs to another master.
+        // Leave both lines released without a STOP. Never test slave ACKs here.
+        if (arbitrate && release && !level) {
+            *e = kI2cBusy;
+            return false;
+        }
         io_.scl(io_.ctx, false);
         lastFall_ = io_.now(io_.ctx);
         return level;
     }
-    bool writeByte(uint8_t byte, int *e)
+    bool writeByte(uint8_t byte, int *e, bool arbitrate)
     {
         for (int i = 7; i >= 0; --i) {
-            bit((byte >> i) & 1, e);
+            bit((byte >> i) & 1, e, arbitrate);
             if (*e) return false;
         }
         const bool nack = bit(true, e);   // the device pulls SDA low to acknowledge
