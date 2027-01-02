@@ -620,6 +620,12 @@ def check(payload, daily=False, stage3c=False, dyld_cache=None, dual_proof=None)
                     print('PASS OPD2413 3D-1 speaker and compact telemetry')
                     if {'wifi=6','wifi=8'}.intersection(line.split()) or b'[wifi] stage=' in kernel:
                         check_wifi(kernel,line)
+                        if 'wifi=8' in line.split() and cfg['boot'].get('timeout') == 0:
+                            require(all(m in kernel for m in (
+                                b'scan_req=%u/%u named=%u/%u', b'walks=%u/%u/%u',
+                                b'held=%u/%u/%u/%u', b'aicl9=', b'rearm9=',
+                            )), 'quiet OPD2413 payload has stale WLAN or charging code')
+                            print('PASS Erhai scan completion, list walks and fixed PD recovery counters')
                 if v16:
                     require(not any(s.startswith('armcpu-psci-idle') for s in line.split()), 'untested PSCI idle')
                     thermal = b'ErhaiThermal17' if v17 else b'ErhaiThermal16'

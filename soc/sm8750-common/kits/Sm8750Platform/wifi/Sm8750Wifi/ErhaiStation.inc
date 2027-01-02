@@ -22,6 +22,14 @@ uint64_t scanLimit, lastScan, connectedAt;
 uint32_t ipReady, addressBaseline;
 uint64_t checkAddressAt;
 
+// CWFScanResult compares the 0x8d0 timestamp with CLOCK_MONOTONIC_RAW.
+// Leave firmware, authentication and address deadlines on the awake clock.
+uint64_t scanClockNs() {
+    uint64_t ns=0;
+    absolutetime_to_nanoseconds(mach_continuous_time(),&ns);
+    return ns;
+}
+
 void signalStation() {
     wakeStation=true;
     IOLockWakeup(stationLock,&wakeStation,true);
@@ -29,8 +37,24 @@ void signalStation() {
 
 int requestApple(bool set,int32_t type,int32_t *value,uint8_t *buf,uint32_t *size) {
     if (!stationLock || !size || !value || *size>16384 || (*size && !buf)) return EINVAL;
+    const bool privilegedWalk=!set && (type==a80211::kScanResult || type==policy::kBeaconScanCache)
+                              && !proc_suser(current_proc());
+    uint64_t serviceThread=0;
+    // GET11 can consume a synchronous cache request only on the thread
+    // that issued it. The TID is for comparison, never a grant of privilege.
+    if (privilegedWalk && type==a80211::kScanResult) {
+        serviceThread=thread_tid(current_thread());
+    } else if (((set && type==a80211::kScanReq && *size==0x1598) ||
+         (!set && type==policy::kPowerDebugInfo && *size==0xa08)) && !proc_suser(current_proc())) {
+        char process[17]{};
+        proc_selfname(process,sizeof process);
+        if (!__builtin_memcmp(process,"wifid",6)) serviceThread=thread_tid(current_thread());
+    }
     IOLockLock(stationLock);
-    const int rc=apple.request(set,type,value,buf,size,nowMs());
+    const int rc=apple.request(set,type,value,buf,size,nowMs(),scanClockNs(),privilegedWalk,serviceThread);
+    if (serviceThread && !set && type==policy::kPowerDebugInfo) signalStation();
+    if (privilegedWalk && rc==a80211::kErrEndOfResults && apple.noteListRead())
+        signalStation();
     publishAppleDiag(apple.diagnostics());
     if (!rc && set) {
         if (!apple.authorized(txSerial)) {
@@ -62,10 +86,18 @@ __attribute__((noinline)) void events() {
     policy::Event e;
     for (unsigned i=0;i<16;++i) {
         IOLockLock(stationLock);
-        const bool next=apple.pop(e);
+        bool held=false;
+        const bool next=apple.takeNotice(e,held);
         IOLockUnlock(stationLock);
         if (!next) break;
-        if (erhai_wifi_net_event(e.code,e.data,e.length)) increment(EventErrors);
+        const int rc=erhai_wifi_net_event(e.code,e.data,e.length);
+        if (rc) increment(EventErrors);
+        if (e.code==a80211::kEvScanDone) {
+            IOLockLock(stationLock);
+            apple.endScanNotice(held,!rc);
+            publishAppleDiag(apple.diagnostics());
+            IOLockUnlock(stationLock);
+        }
         netdetail::wipe(e.data,sizeof e.data);
     }
 }
@@ -152,7 +184,8 @@ void supplyScan(bool ok,bool fresh=true) {
     IOLockLock(stationLock);
     apple.setCountry(scanLink.reg.alpha2);
     if (ok && !fresh) apple.completeCachedScan();
-    else apple.scanned(list,ok);
+    else apple.scanned(list,ok,scanClockNs());
+    publishAppleDiag(apple.diagnostics());
     IOLockUnlock(stationLock);
     if (ok && fresh) {
         lastScan=nowMs();
@@ -166,28 +199,43 @@ void supplyScan(bool ok,bool fresh=true) {
 // A new passive survey owns a separate scan ID. Cache-only requests are
 // answered from Apple's private snapshot and never reach this path.
 void scanTurn(uint64_t now) {
+    if (!scanRequested) return;
+    IOLockLock(stationLock);
+    const bool cancelled=apple.scanCancelled();
+    const bool cached=apple.cacheAvailable();
+    const bool recent=apple.recentScan(scanClockNs());
+    IOLockUnlock(stationLock);
     if (refresh.active) {
+        // Drain the old scan ID before reusing the radio. Neither a late
+        // completion nor its rows may satisfy a replacement request.
+        if (cancelled && !refresh.complete && !refresh.stopSent) {
+            WmiWriter w;
+            const auto n=wmiBuildStopScan(w,wmiScratch,sizeof wmiScratch,refresh.request);
+            if (n && linkSendWmi(scanLink,wmiScratch,n)==1) {
+                refresh.stopSent=true;
+                if (refresh.deadline>now+1000) refresh.deadline=now+1000;
+            }
+        }
         if (!refresh.complete && now<refresh.deadline) return;
-        if (!refresh.complete) {
+        if (!refresh.complete && !refresh.stopSent) {
             WmiWriter w;
             const auto n=wmiBuildStopScan(w,wmiScratch,sizeof wmiScratch,refresh.request);
             if (n) (void)linkSendWmi(scanLink,wmiScratch,n);
         }
+        if (cancelled) refresh.ok=false;
         refresh.end(scanLink,radioOnline?station.bssid:nullptr);
         supplyScan(refresh.ok);
         return;
     }
-    if (!scanRequested || (joinSerial && !radioOnline)) return;
+    if (cancelled) { supplyScan(false); return; }
+    if (joinSerial && !radioOnline) return;
     // Coalesce only if Apple still has a cache. An explicit clear followed
     // by a live request while detached must submit a new passive survey.
-    // The independent on-channel hold during DHCP always wins. An empty
-    // cache can wait only through the bounded command admission interval.
-    IOLockLock(stationLock);
-    const bool cached=apple.cacheAvailable();
-    IOLockUnlock(stationLock);
-    if (policy::reuseScan(now,cached?lastScan:0,radioOnline,connectedAt,
+    // A cleared cache cannot satisfy a live scan. Keep the request until
+    // the IP hold expires, then give firmware its normal admission window.
+    if (policy::reuseScan(now,recent?lastScan:0,radioOnline,connectedAt,
                           __atomic_load_n(&ipReady,__ATOMIC_ACQUIRE) != 0)) {
-        if (!cached && now<scanLimit) return;
+        if (!cached) { scanLimit=now+2000; return; }
         supplyScan(true,false);
         return;
     }
@@ -381,12 +429,14 @@ __attribute__((noinline)) int serveStation() {
     publish(Finished,1);
     const uint64_t setupUntil=nowMs()+2000;
     for (;;) {
-        uint64_t now=nowMs();
         IOLockLock(stationLock);
+        // Compare the receipt's deadline with a timestamp taken after
+        // any SET10 that acquired this lock first.
+        const uint64_t now=nowMs();
         apple.tick(now);
         bool leave=apple.takeDisconnect();
         const bool powered=apple.power;
-        if (powered && !scanRequested && apple.takeScan()) {
+        if (powered && !scanRequested && apple.takeScan(scanClockNs())) {
             scanRequested=true;
             scanLimit=now+2000;
         }
@@ -433,12 +483,13 @@ __attribute__((noinline)) int serveStation() {
     return 0;
 }
 
-void stationDown() {
+void stationDown(bool retryAllowed=false) {
     if (!netStarted) return;
     closePort(2);
     if (scanRequested) supplyScan(false);
     IOLockLock(stationLock);
-    apple.radioDown();
+    if (retryAllowed) apple.radioDown(true);
+    else apple.radioDown();
     IOLockUnlock(stationLock);
     events();
     joinSerial=0;

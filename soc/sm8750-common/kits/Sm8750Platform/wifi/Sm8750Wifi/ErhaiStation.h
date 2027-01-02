@@ -13,13 +13,13 @@
 
 namespace sm8750wifi::erhai {
 struct Refresh {
-    bool active=false, complete=false, ok=false;
+    bool active=false, complete=false, ok=false, stopSent=false;
     uint32_t serial=0;
     uint64_t deadline=0;
     WmiScanRequest request;
     void begin(Link &link,uint64_t now) {
         active=true;
-        complete=ok=false;
+        complete=ok=stopSent=false;
         request=link.request;
         serial=serial%0x7ff+1;
         request.scanId=kWmiScanId+0x800+serial;

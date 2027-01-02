@@ -28,6 +28,17 @@ static bool radioOnline,attachedPeer,scanRequested,stopping,wakeStation;
 static uint32_t txSerial,joinSerial,ipReady,addressBaseline,reoqIndex;
 static uint64_t scanLimit,lastScan,nextSnapshot,stopLimit,checkAddressAt,connectedAt;
 static uint64_t nowMs() { return m.now; }
+static uint64_t sleepNs;
+static uint64_t scanClockNs() { return m.now*1000000ull+sleepNs; }
+static unsigned scanStarts,scanStops;
+static uint64_t callerThread=1;
+static const char *callerProcess="other";
+static uint64_t current_thread() { return callerThread; }
+static uint64_t thread_tid(uint64_t t) { return t; }
+static void proc_selfname(char *out,int capacity) {
+    assert(!ownerLock.held && strlen(callerProcess)<size_t(capacity));
+    memcpy(out,callerProcess,strlen(callerProcess)+1);
+}
 static void IOLockWakeup(IOLock *l,bool *b,bool single) {
     assert(l==stationLock && l->held && *b && single);
 }
@@ -50,11 +61,16 @@ static bool dpStageTx(SimDp &d,const uint8_t *f,uint32_t n) {
 static void dpFlushTx(SimDp &,SimIo &) {}
 template<class F>static void dpPollEx(SimDp &,SimIo &,F,bool) {}
 static int mockSend(Link &,const uint8_t *p,unsigned length) {
+    if ((wmiGet(p,0)&kWmiCmdIdMask)==kWmiCmdStopScan) {
+        ++scanStops;
+        return 1;
+    }
     if((wmiGet(p,0)&kWmiCmdIdMask)==kWmiCmdVdevInstallKey){
         commands.emplace_back(p,p+length);
         return 1;
     }
     if ((wmiGet(p,0)&kWmiCmdIdMask)==kWmiCmdStartScan && refresh.active) {
+        ++scanStarts;
         uint32_t size=0;
         const auto *cmd=wmiFind(p+4,length-4,kWmiTagStartScanCmd,&size);
         assert(cmd && size==kWmiStartScanWords*4);
@@ -80,7 +96,7 @@ static void stepHardware(unsigned ms=2,bool keyTimeout=false) {
     m.now+=ms;
     apple.tick(m.now);
     if(apple.takeDisconnect()) cancelJoin(m.now,2);
-    if(apple.power && !scanRequested && apple.takeScan()) {
+    if(apple.power && !scanRequested && apple.takeScan(scanClockNs())) {
         scanRequested=true;scanLimit=m.now+2000;
     }
     events();
@@ -125,6 +141,7 @@ static void injectKey(const Bytes &pdu) {
 static void boot(bool protect,bool five){
     assert(!joinSerial&&!radioOnline&&!txSerial&&!ownerLock.held&&!heldMbuf);
     m.~Model();new(&m) Model{};
+    sleepNs=0;
     m.begin(fastOptions(),false);
     environment=station.env;
     reorders[0]=reorders[1]=environment.reoq;
@@ -303,6 +320,244 @@ static void securePort(bool timeout=false){
     complete(1);stepHardware();
     assert(commands.size()==2 && authorized() && station.authorized && owner::m.authorizeValue==1);
 }
+static int liveScan() {
+    uint8_t q[5528]={1};
+    q[0x34]=1;
+    return query(true,a80211::kScanReq,q,sizeof q);
+}
+static unsigned walk(int type,uint32_t age) {
+    alignas(8) uint8_t row[2280]{};
+    int rc;
+    unsigned n=0;
+    while (!(rc=query(false,type,row,sizeof row))) {
+        uint32_t delta;
+        uint64_t stamp;
+        memcpy(&delta,row+offsetof(a80211::ScanResult,ageMs),4);
+        memcpy(&stamp,row+0x8d0,8);
+        assert(++n<=kScanEntriesMax && delta==age &&
+               stamp+uint64_t(age)*1000000ull==owner::scanClockNs());
+    }
+    assert(rc==a80211::kErrEndOfResults);
+    return n;
+}
+static void hearAgain() {
+    auto &list=owner::scanLink.scan;
+    auto heard=list.entries[0];
+    addToList(list,beacon(aa.data(),fixtureNetwork,sizeof fixtureNetwork,heard.security.rsn,
+        heard.freq>3000,heard.capability,Bytes(apRsn.begin()+2,apRsn.end())),heard.freq,-56);
+    assert(list.roundFrames && list.entries[0].heardRound==list.round);
+}
+static void testServiceCacheCallback() {
+    using namespace owner;
+    boot(true,true);
+    unsigned before=kevs,starts=scanStarts;
+    auto held=[](unsigned bytes=5528) {
+        uint8_t b[5528]={1}; b[0x34]=3;
+        return query(true,a80211::kScanReq,b,bytes);
+    };
+    auto afterAsync=[]() {
+        uint8_t q[0xa08]{};
+        assert(query(false,erhai::kPowerDebugInfo,q,sizeof q)==a80211::kErrUnsupported);
+    };
+    // Caller gating, exact wire size, no notice for GET alone or the
+    // synchronous form that reads the cache before any async acknowledgement.
+    assert(!held());afterAsync();events();
+    callerProcess="wifid";
+    afterAsync();events();
+    assert(!held(56));afterAsync();events();
+    assert(!held());events();
+    uint8_t shortQuery[8]{};
+    assert(query(false,erhai::kPowerDebugInfo,shortQuery,sizeof shortQuery)==a80211::kErrUnsupported);
+    events();assert(kevs==before);
+    assert(walk(a80211::kScanResult,0)==2);
+    afterAsync();events();
+    assert(kevs==before && scanStarts==starts);
+    assert(!held());
+    ++callerThread;afterAsync();events();
+    assert(kevs==before);
+    --callerThread;
+    root=false;afterAsync();events();root=true;
+    assert(kevs==before);
+    afterAsync();events();events();afterAsync();events();
+    assert(kevs==before+1 && !lastPayload && scanStarts==starts);
+    assert(walk(a80211::kScanResult,0)==2);
+    assert(apple.diagnostics().cachedNotified==1);
+    assert(!held());stepHardware(1501);afterAsync();events();
+    assert(kevs==before+1);
+    // A real scan supersedes an undelivered cache notice. A stale
+    // notification must not allow reading before its radio round finishes.
+    stepHardware(2000);
+    assert(!held());afterAsync();
+    assert(!liveScan());stepHardware();
+    assert(refresh.active && kevs==before+1);
+    hearAgain();stepHardware(60);
+    assert(!refresh.active && kevs==before+2 && scanStarts==starts+1);
+    for (int op:{int(erhai::kAbortScan),int(a80211::kScanCacheClear),int(a80211::kDisassociate)}) {
+        assert(!held());afterAsync();
+        assert(!query(true,op,nullptr,0));
+        events();assert(kevs==before+2);
+    }
+    a80211::Power off{1,1,{0}},on{1,1,{1}};
+    assert(!held());afterAsync();
+    assert(!query(true,a80211::kPower,&off,sizeof off));
+    stationDown(true);
+    assert(kevs==before+3);
+    assert(!query(true,a80211::kPower,&on,sizeof on));
+    assert(!held());afterAsync();events();
+    assert(kevs==before+4);
+    supplyScan(true);
+    events();events();
+    assert(kevs==before+5 && !lastPayload && apple.diagnostics().cachedNotified==2);
+    // A real notification waiting for delivery also services this waiter.
+    // While it is being posted, no new waiter may be installed.
+    assert(!liveScan());
+    assert(!query(true,erhai::kAbortScan,nullptr,0));
+    assert(!held());afterAsync();
+    policy::Event e{};
+    bool supplemental=true;
+    assert(apple.takeNotice(e,supplemental) && !supplemental && e.code==a80211::kEvScanDone);
+    assert(held()==EBUSY && liveScan()==EBUSY);
+    apple.endScanNotice(false,true);
+    assert(!apple.takeNotice(e,supplemental));
+    // The new ON and the confirmed cache request reached the ioctl before
+    // the old radio finished parking. Do not lose that receipt at teardown.
+    boot(true,true);
+    assert(!query(true,a80211::kPower,&off,sizeof off));
+    assert(!query(true,a80211::kPower,&on,sizeof on));
+    assert(!held());afterAsync();
+    stationDown(true);events();
+    before=kevs;
+    assert(!apple.diagnostics().cachedNotified);
+    supplyScan(true);events();events();
+    assert(kevs==before+1 && apple.diagnostics().cachedNotified==1);
+    // An aborted live round has already posted its own completion, but
+    // firmware is still draining the old scan ID. A new waiter needs its own.
+    boot(true,true);
+    stepHardware(3000);assert(!liveScan());stepHardware();
+    assert(refresh.active && !query(true,erhai::kAbortScan,nullptr,0));
+    events();before=kevs;
+    assert(!held());afterAsync();events();stepHardware(60);
+    assert(!refresh.active && kevs==before+1 && apple.diagnostics().cachedNotified==1);
+    // A display hint can cancel a background survey, not a cache receipt.
+    boot(true,true);
+    stepHardware(18010);
+    assert(refresh.active && !held());afterAsync();
+    before=kevs;
+    assert(!query(true,erhai::kDisplayState,nullptr,0));
+    events();stepHardware(60);
+    assert(!refresh.active && kevs==before+1 && apple.diagnostics().cachedNotified==1);
+    callerProcess="other";
+    puts("PASS 24A446 async cached scan handshake, synchronous walk, cancellation, power cycle and notice isolation");
+}
+static void testCacheReaderIsolation() {
+    using namespace owner;
+    // The same privileged process may have a second cache walker between
+    // the first thread's SET10 and GET115, or before delivery of event 10.
+    // Start a named walk with the second fixture row selected first.
+    for (bool confirmed:{false,true}) for (const char *reader:{"wifid","configd"}) {
+        boot(true,true);
+        const unsigned before=kevs, starts=scanStarts;
+        callerProcess="wifid";
+        uint8_t ask[0x1598]={1};
+        ask[0x34]=3;
+        ask[0x10]=3;
+        memcpy(ask+0x14,"lab",3);
+        assert(!query(true,a80211::kScanReq,ask,sizeof ask));
+        auto confirm=[](){
+            uint8_t info[0xa08]{};
+            assert(query(false,erhai::kPowerDebugInfo,info,sizeof info)==a80211::kErrUnsupported);
+        };
+        if (confirmed) confirm();
+        callerProcess=reader;
+        ++callerThread;
+        alignas(8) uint8_t row[2280]{};
+        assert(!query(false,a80211::kScanResult,row,sizeof row));
+        assert(apple.diagnostics().cachedCancelled==0);
+        assert(!memcmp(row+0x61,fixtureNetwork,sizeof fixtureNetwork));
+        --callerThread;
+        callerProcess="wifid";
+        if (!confirmed) confirm();
+        events();events();
+        const auto &d=apple.diagnostics();
+        assert(kevs==before+1 && scanStarts==starts && !lastPayload);
+        assert(d.cachedArmed==1 && d.cachedConfirmed==1 && d.cachedNotified==1 && !d.cachedCancelled);
+        assert(!query(false,a80211::kScanResult,row,sizeof row) && !memcmp(row+0x61,"lab",3));
+        assert(walk(a80211::kScanResult,0)==1);
+    }
+    callerProcess="other";
+    puts("PASS independent privileged GET11 before and after GET115 preserves waiter and first result");
+}
+static void scanRecovery(){
+    using namespace owner;
+    a80211::Power off{1,1,{0}},on{1,1,{1}};
+    boot(true,true);
+    for (unsigned i=0;i<3;++i) {
+        assert(!query(true,a80211::kPower,&off,sizeof off));
+        if (i==0) stationDown(true);
+        m.now+=2000;
+        assert(!query(true,a80211::kPower,&on,sizeof on));
+        events();
+        unsigned before=kevs;
+        if (i==1) stationDown(true);
+        assert(!liveScan());
+        if (i==2) stationDown(true); // ON and live request raced park
+        assert(!apple.takeScan() && kevs==before);
+        m.now+=6000;
+        sleepNs+=34000000000ull;
+        supplyScan(true);
+        events();
+        stepHardware(3);
+        assert(kevs==before+1 && !scanRequested && !refresh.active);
+        assert(walk(a80211::kScanResult,3)==2 && walk(erhai::kBeaconScanCache,3)==2);
+    }
+    // Reading an old snapshot must not silently make it young. No new
+    // work without demand, no RF on unprivileged walks or after SET90.
+    unsigned before=kevs, n=scanStarts;
+    stepHardware(100000);
+    assert(scanStarts==n);
+    root=false;
+    assert(walk(a80211::kScanResult,100003)==2);
+    root=true;
+    stepHardware();
+    assert(scanStarts==n);
+    assert(walk(erhai::kBeaconScanCache,100005)==2 && walk(a80211::kScanResult,100005)==2);
+    stepHardware();
+    assert(scanStarts==n+1 && refresh.active);
+    hearAgain();
+    stepHardware(60);
+    assert(kevs==before && !refresh.active && walk(a80211::kScanResult,0)>0);
+    stepHardware(18000);
+    assert(walk(a80211::kScanResult,18000)>0);
+    assert(refresh.active && !liveScan()); // adopt, don't launch a second round
+    hearAgain();stepHardware(60);
+    assert(kevs==before+1 && scanStarts==n+2);
+    for (auto cancel:{int(a80211::kScanCacheClear),int(erhai::kAbortScan)}) {
+        stepHardware(3000);
+        assert(!liveScan());
+        stepHardware();
+        assert(refresh.active);
+        unsigned stops=scanStops;
+        assert(!query(true,cancel,nullptr,0) && !liveScan());
+        stepHardware();
+        assert(scanStops==stops+1);
+        stepHardware(60);
+        assert(!refresh.active);
+        if (cancel==a80211::kScanCacheClear) assert(!walk(a80211::kScanResult,0));
+        stepHardware();
+        assert(refresh.active);
+        hearAgain();stepHardware(60);
+        assert(!refresh.active && walk(a80211::kScanResult,0)==1);
+    }
+    assert(!query(true,a80211::kScanCacheClear,nullptr,0));
+    stepHardware(20000);
+    assert(!walk(a80211::kScanResult,0) && !apple.takeScan());
+    stationDown(false);
+    assert(!query(true,a80211::kPower,&off,sizeof off));
+    assert(!query(true,a80211::kPower,&on,sizeof on));
+    assert(liveScan()==EBUSY);
+    events();
+    puts("PASS scan resume, continuous age, cache-only walks, passive refresh, joined live request, abort/clear and hard stop");
+}
 static void scan() {
     uint8_t req[56]{};req[0]=1;
     req[0x34]=1;
@@ -317,11 +572,7 @@ static void scan() {
                                         unsigned(owner::metric(owner::Scans)==before));
     assert(owner::refresh.active && owner::refresh.request.passive);
     // Hear the selected lab peer again, but not the second, stale fixture.
-    auto &list=owner::scanLink.scan;
-    auto heard=list.entries[0];
-    addToList(list,beacon(aa.data(),fixtureNetwork,sizeof fixtureNetwork,heard.security.rsn,
-        heard.freq>3000,heard.capability,Bytes(apRsn.begin()+2,apRsn.end())),heard.freq,-56);
-    assert(list.roundFrames && list.entries[0].heardRound==list.round);
+    hearAgain();
     owner::stepHardware(60);
     assert(!owner::refresh.active && owner::metric(owner::Scans)==before+1);
     alignas(8) uint8_t reply[2280]{};
@@ -377,6 +628,19 @@ template<class Req>static void session(int security,bool five,bool broadcast,boo
             firstByte=secondByte=0;
         }
         lease(rsn,broadcast);
+        if (stale) {
+            // A DHCP hold cannot complete a live scan with a cleared cache.
+            assert(!query(true,a80211::kScanCacheClear,nullptr,0) && !liveScan());
+            owner::stepHardware();
+            owner::stepHardware(2050);
+            assert(owner::scanRequested && !owner::refresh.active);
+            owner::stepHardware(7000);
+            assert(owner::refresh.active);
+            hearAgain();owner::stepHardware(60);
+            assert(walk(a80211::kScanResult,0)==1);
+            owner::stepHardware(20000);
+            assert(walk(a80211::kScanResult,20000)==1 && !owner::apple.takeScan());
+        }
         assert(!query(true,a80211::kDisassociate,nullptr,0));
         assert(!owner::txSerial);
         owner::stepHardware();
@@ -401,6 +665,9 @@ template<class Req>static void session(int security,bool five,bool broadcast,boo
 }
 int main() {
     checkAttach();gInterface=&en;gLinkLock=&lock;
+    testServiceCacheCallback();
+    testCacheReaderIsolation();
+    scanRecovery();
     for(int sec=0;sec<3;++sec)for(int band=0;band<2;++band)for(bool group:{false,true}){
         session<a80211::AssociateRequestLegacy>(sec,band,group);
         session<a80211::AssociateRequest27>(sec,band,group);

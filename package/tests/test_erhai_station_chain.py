@@ -59,7 +59,7 @@ def host_files(tmp):
              + select(worker,'void supplyScan(', '__attribute__((noinline)) void beginJoin(')
              + select(worker,'__attribute__((noinline)) void beginJoin(',
                       '__attribute__((noinline)) int serveStation()'))
-    funcs += worker[worker.index('void stationDown()'):]
+    funcs += worker[worker.index('void stationDown('):]
     stop_select = select(worker,'if (port.keys.completionUncertain) return -716;', 'sleepStation(stopping')
     (tmp/'uncertain.inc').write_text(stop_select)
     for required in ('stationDown','requestApple','queueEthernet','events','closePort','stationEvent','supplyScan',

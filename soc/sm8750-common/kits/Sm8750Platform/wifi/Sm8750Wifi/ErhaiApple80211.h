@@ -25,6 +25,8 @@ struct Event { uint32_t code, length; uint8_t data[sizeof(AssocDone)]; };
 
 enum : int32_t {
     kRssiBounds = 106,
+    kPowerDebugInfo = 115,
+    kDisplayState = 365,
     kAbortScan = 382,
     kBeaconScanCache = 390,
     kDeviceTypeInDhcpAllow = 552,
@@ -39,6 +41,11 @@ struct AppleDiag {
     uint32_t lastJoinLen, lastJoinHdr0, lastJoinHdr4, lastJoinHdr8, lastJoinHdrC;
     uint32_t lastJoinKeyLen, lastJoinCipher;
     int32_t lastJoinErr;
+    // Aggregate counts only. No network identifiers, request bytes or
+    // credential contents are part of the scan summary.
+    uint32_t cachedRequests, liveRequests, namedRequests, namedMatches;
+    uint32_t beaconWalks, expiredWalks, emptyWalks;
+    uint32_t cachedArmed, cachedConfirmed, cachedNotified, cachedCancelled;
 };
 
 // Keep this object in static or heap storage. GET replies reuse the shared
@@ -57,7 +64,20 @@ class Apple final : private a80211::State {
     uint32_t head, queued, serial;
     uint32_t beaconCursor, powerSaveMode, requestedAuthUpper;
     bool joinWanted, disconnectWanted, scanWanted, scanning, discardScan, suspended;
-    uint64_t startMs, clockMs, scanMs;
+    bool restartable, warming, refreshOnly, displayOff;
+    bool cachedWindowUsed;
+    uint8_t pendingName[kSsidMax], pendingLength;
+    uint32_t firstResult, readerCursor[2];
+    bool orderedWalk;
+    // 24A446 wifid uses Apple80211ScanAsync, which registers the waiter
+    // only AFTER SET10 returns. Synchronous cache readers owe no event.
+    uint64_t heldCaller, heldAt;
+    bool heldConfirmed, postingScan;
+    uint64_t startMs, clockMs, sampleNs, scanNs, refreshAfterNs, browseUntilNs;
+    // wifid filters GET390 at 30 s and may only walk the list every
+    // 70-80 s. Leave enough time for the passive survey itself (~4 s).
+    static constexpr uint64_t kRefreshNs=18000000000ull;
+    static constexpr uint64_t kBrowseNs=95000000000ull;
     sm8750_wifi_profile profile;
     AppleDiag diag;
     alignas(8) uint8_t scratch[a80211::kScratchBytes];
@@ -149,25 +169,67 @@ class Apple final : private a80211::State {
         association=a80211::Association{};
         association.result=result;
     }
-    void clearScan() {
-        wipe(&scan,sizeof scan);
-        cursor=0;
-        beaconCursor=0;
-        scanMs=0;
-        cacheCleared=true;
+    void clearTarget() {
+        wipe(pendingName,sizeof pendingName);
+        pendingLength=0;
+    }
+    // The 24A446 user-forced join callback compares the first entry.
+    // Select a view for a single GET11 walk, never reorder the shared
+    // snapshot, truncate a wildcard list, or direct a probe over the air.
+    void orderResults(const uint8_t *name,uint32_t length,bool recordMatch=true) {
+        cursor=firstResult=0;
+        orderedWalk=false;
+        if (!length) return;
+        if (recordMatch) ++diag.namedRequests;
+        for (uint32_t i=0;i<scan.count;++i) {
+            const auto &b=scan.bss[i];
+            if (b.hidden || b.ssidLength!=length || __builtin_memcmp(b.ssid,name,length)) continue;
+            firstResult=i;
+            orderedWalk=true;
+            if (recordMatch) ++diag.namedMatches;
+            break;
+        }
+    }
+    void finishLiveScan() {
+        orderResults(pendingName,pendingLength);
+        clearTarget();
+        pushNotice(a80211::kEvScanDone);
+    }
+    void forgetHeld() {
+        if (heldCaller) ++diag.cachedCancelled;
+        heldCaller=heldAt=0;
+        heldConfirmed=false;
+    }
+    void cancelScan(bool keepTarget=false,bool keepReceipt=false) {
+        if (!keepReceipt) forgetHeld();
+        if (!keepTarget) clearTarget();
+        orderedWalk=false;
+        firstResult=cursor=0;
+        browseUntilNs=0;
         if (scanning && !discardScan) {
             discardScan=true;
-            pushNotice(a80211::kEvScanDone);
+            if (!refreshOnly) pushNotice(a80211::kEvScanDone);
         }
         if (scanWanted) {
             scanWanted=false;
-            pushNotice(a80211::kEvScanDone);
+            if (!refreshOnly) pushNotice(a80211::kEvScanDone);
         }
+        refreshOnly=false;
+    }
+    void clearScan(bool keepTarget=false,bool keepReceipt=false) {
+        cancelScan(keepTarget,keepReceipt);
+        wipe(&scan,sizeof scan);
+        readerCursor[0]=readerCursor[1]=0;
+        cursor=beaconCursor=0;
+        scanNs=refreshAfterNs=0;
+        cacheCleared=true;
     }
     int startScan(const a80211::Req &rq,const Staged &b) {
         using namespace a80211;
         if (!power) return kErrPowerOff;
-        if (suspended) return kBusy;
+        // During an explicit OFF -> ON the owner's first passive survey
+        // can satisfy a live request. A failed/stopped worker cannot.
+        if (suspended && !warming) return kBusy;
         const bool many=rq.type==kScanReqMultiple;
         const uint32_t at=many?kScanMultiTypeAt:kScanReqTypeAt;
         if (!b.data || b.capacity<at+4) return kErrInval;
@@ -177,10 +239,33 @@ class Apple final : private a80211::State {
             for (uint32_t i=0;i<names;++i)
                 if (word(b.data+kScanMultiEntriesAt+i*kScanMultiEntryBytes+4)>kSsidMax) return kErrInval;
         } else if (word(b.data+kScanReqSsidLengthAt)>kSsidMax) return kErrInval;
-        if (word(b.data+at)==kScanTypeCached) { cursor=0; return 0; }
-        if (scanWanted || scanning || queued+owed()>=kQueue) return kBusy;
-        cursor=0;
-        scanWanted=true;
+        const auto length=many?0u:word(b.data+kScanReqSsidLengthAt);
+        const auto *name=b.data+kScanReqSsidAt;
+        if (word(b.data+at)==kScanTypeCached) {
+            ++diag.cachedRequests;
+            orderResults(name,length);
+            beaconCursor=0;
+            // SET10/86 is privileged. Its first cache-only request may
+            // arrive well after boot and be the last request before the
+            // user opens Settings. Allow one extension per power/wake.
+            // Never fabricate a completion or reset the age of a row.
+            if (!cachedWindowUsed && extendBrowseWindow()) cachedWindowUsed=true;
+            return 0;
+        }
+        if (refreshOnly) {
+            // Upgrade the existing passive round. Its reserved notice now
+            // belongs to the explicit SCAN_REQ.
+            refreshOnly=false;
+        } else {
+            if (scanWanted || (scanning && !discardScan) || queued+owed()>=kQueue) return kBusy;
+            scanWanted=true;
+        }
+        ++diag.liveRequests;
+        orderedWalk=false;
+        cursor=firstResult=0;
+        clearTarget();
+        if (length) __builtin_memcpy(pendingName,name,length);
+        pendingLength=uint8_t(length);
         return 0;
     }
     int join(const a80211::Req &rq,const a80211::UserIo &io) {
@@ -277,14 +362,12 @@ class Apple final : private a80211::State {
         }
         if (!err && queued+owed()+7>kQueue) err=kBusy;
         if (!err) {
+            browseUntilNs=0;
             if (pending() || association.authorized) {
                 disconnectWanted=true;
                 stop(2,true);
             }
-            if (scanWanted) {
-                scanWanted=false;
-                pushNotice(kEvScanDone);
-            }
+            if (scanWanted || refreshOnly) cancelScan();
             if (!++serial) ++serial;
             profile=p;
             joinWanted=true;
@@ -308,10 +391,23 @@ class Apple final : private a80211::State {
         case kScanReq: case kScanReqMultiple: return startScan(rq,b);
         case kScanCacheClear: clearScan(); return 0;
         case kAbortScan:
-            if (scanWanted) {
-                scanWanted=false;
-                pushNotice(kEvScanDone);
-            }
+            cancelScan();
+            return 0;
+        case kDisplayState:
+            // 24A446 wifid passes this hint as a scalar. Do not change
+            // display power, station power or user-requested scans.
+            if (rq.length || (rq.value!=0 && rq.value!=1)) return kErrInval;
+            if (displayOff && rq.value) cachedWindowUsed=false;
+            displayOff=!rq.value;
+            if (displayOff) {
+                browseUntilNs=0;
+                // A screen hint cancels background RF, not a client's
+                // separately confirmed read of the existing cache.
+                if (refreshOnly) {
+                    if (scanning) discardScan=true;
+                    scanWanted=refreshOnly=false;
+                }
+            } else noteListRead();
             return 0;
         case kPowerSave: {
             uint32_t mode=0;
@@ -337,10 +433,13 @@ class Apple final : private a80211::State {
             const bool on=p.state[0]!=0;
             if (queued+owed()+1+unsigned(on && !power)>kQueue && (on || !power)) return kBusy;
             if (!on && power) {
+                cachedWindowUsed=false;
                 disconnectWanted=true;
                 stop(2,true);
                 clearScan();
             }
+            if (!on) warming=false;
+            else if (!power && suspended && restartable) warming=true;
             power=on;
             pushNotice(kEvPowerChanged).bytes[0]=uint8_t(power);
             return 0;
@@ -356,7 +455,8 @@ class Apple final : private a80211::State {
         default: return kErrUnsupported;
         }
     }
-    int getRequest(a80211::Req &rq,const a80211::UserIo &io,Staged &b,uint32_t &length) {
+    int getRequest(a80211::Req &rq,const a80211::UserIo &io,Staged &b,uint32_t &length,
+                   bool privilegedWalk) {
         using namespace a80211;
         const bool beaconCache=rq.type==kBeaconScanCache;
         switch (rq.type) {
@@ -410,7 +510,7 @@ class Apple final : private a80211::State {
         }
         case kScanResult: case kBeaconScanCache: case kCurrentNetwork:
             if (b.capacity<offsetof(ScanResult,elements)) return kErrInval;
-            nowNs=((rq.type==kScanResult || beaconCache) && scanMs?scanMs:clockMs)*1000000ull;
+            nowNs=(rq.type==kScanResult || beaconCache) && scanNs?scanNs:sampleNs;
             break;
         case kState:
             association.state=association.authorized?kStateRun:pending()?kStateAuth:
@@ -427,14 +527,34 @@ class Apple final : private a80211::State {
         const Identity identity={"Sm8750Wifi","WCN7860","en0"};
         a80211::Req query=rq;
         uint32_t savedCursor=cursor;
-        if (beaconCache) {
+        // Readers without SET authority keep the ordinary enumeration.
+        // They cannot see or consume the service's preferred first row.
+        const bool reader=!privilegedWalk && (rq.type==kScanResult || beaconCache);
+        if (reader) {
+            query.type=kScanResult;
+            cursor=readerCursor[unsigned(beaconCache)];
+        } else if (beaconCache) {
             query.type=kScanResult;
             cursor=beaconCursor;
+        } else if (rq.type==kScanResult && firstResult && cursor<=firstResult) {
+            cursor=cursor?cursor-1:firstResult;
         }
         const auto reply=handle(*this,identity,false,query,io,scratch);
-        if (beaconCache) {
+        if (reader) {
+            readerCursor[unsigned(beaconCache)]=cursor;
+            cursor=savedCursor;
+        } else if (beaconCache) {
             beaconCursor=cursor;
             cursor=savedCursor;
+            if (reply.error==kErrEndOfResults) {
+                ++diag.beaconWalks;
+                if (!scan.count || cacheCleared) ++diag.emptyWalks;
+                else if (sampleNs>scanNs && (sampleNs-scanNs)/1000000ull>30000)
+                    ++diag.expiredWalks;
+            }
+        } else if (rq.type==kScanResult && orderedWalk) {
+            if (reply.error==kErrEndOfResults) { firstResult=0; orderedWalk=false; }
+            else cursor=savedCursor+unsigned(!reply.error);
         }
         rq.value=query.value;
         if (reply.error) return reply.error;
@@ -453,8 +573,8 @@ class Apple final : private a80211::State {
                 used=uint16_t(end);
             }
             __builtin_memcpy(b.data+offsetof(ScanResult,elementsLength),&used,2);
-            if ((rq.type==kScanResult || beaconCache) && scanMs && clockMs>scanMs) {
-                const uint64_t elapsed=clockMs-scanMs;
+            if ((rq.type==kScanResult || beaconCache) && scanNs && sampleNs>scanNs) {
+                const uint64_t elapsed=(sampleNs-scanNs)/1000000ull;
                 const uint32_t age=elapsed>UINT32_MAX?UINT32_MAX:uint32_t(elapsed);
                 __builtin_memcpy(b.data+offsetof(ScanResult,ageMs),&age,4);
             }
@@ -480,22 +600,34 @@ public:
     // The hardware thread calls this after quiescing the old radio. A request
     // not yet taken by the worker also requires a terminal response. Keep the
     // desired power and generation counter across the next hardware start.
-    void radioDown() {
+    void radioDown(bool mayRestart=false) {
+        // OFF already cancelled work from the previous generation. If ON
+        // raced parking, keep the request and any cache receipt that
+        // followed that new ON. Neither belongs to the old radio.
+        const bool carry=mayRestart && power && scanWanted && !refreshOnly;
+        if (carry) scanWanted=false;
         if (pending() || association.authorized) stop(2,false);
-        clearScan();
+        clearScan(carry,mayRestart && power);
         scanning=discardScan=disconnectWanted=false;
         suspended=true;
+        restartable=mayRestart;
+        warming=mayRestart && power;
+        scanWanted=carry;
         setCountry("XX");
     }
+    void allowRestartAfterOff() { restartable=true; warming=power; }
     // The caller owns the staged kernel allocation. SET20 consumes and wipes
     // it even on refusal. Output length counts bytes actually written.
-    int request(bool set,int32_t type,int32_t *value,uint8_t *buffer,uint32_t *length,uint64_t nowMs) {
+    int request(bool set,int32_t type,int32_t *value,uint8_t *buffer,uint32_t *length,
+                uint64_t nowMs,uint64_t continuousNs=0,bool privilegedWalk=false,
+                uint64_t serviceThread=0) {
         using namespace a80211;
         if (!length) return kErrInval;
         const uint32_t n=*length;
         *length=0;
         if (n>16384 || (n && !buffer) || (!set && !n && !value)) return kErrInval;
         tick(nowMs);
+        sampleNs=continuousNs?continuousNs:nowMs*1000000ull;
         Staged b{buffer,n};
         const UserIo io{&b,Staged::read,Staged::write};
         Req rq{};
@@ -504,7 +636,17 @@ public:
         rq.length=n;
         rq.data=n?1:0;
         if (set) {
-            const int err=setRequest(rq,io,b);
+            const bool asks=type==kScanReq || type==kScanReqMultiple;
+            const int err=postingScan && asks?kBusy:setRequest(rq,io,b);
+            if (!err && (asks || type==kAssociate || type==kDisassociate || type==kDeauth))
+                forgetHeld();
+            if (!err && serviceThread && type==kScanReq && n==0x1598 &&
+                word(buffer+kScanReqTypeAt)==kScanTypeCached &&
+                (refreshOnly || ((!scanning || discardScan) && !scanWanted))) {
+                heldCaller=serviceThread;
+                heldAt=nowMs;
+                ++diag.cachedArmed;
+            }
             ++diag.setTotal;
             diag.lastSetType=type;
             diag.lastSetErr=err;
@@ -513,7 +655,22 @@ public:
                 wipe(buffer,n);
             return err;
         }
-        const int err=getRequest(rq,io,b,*length);
+        if (heldCaller && serviceThread==heldCaller) {
+            // Physical wifid: 0x100014af4 ScanAsync -> 0x100014b30
+            // CopyValue(115) on the same thread. The synchronous API reads
+            // GET11 directly. Keep the ordinary GET115 result unchanged.
+            if (type==kPowerDebugInfo && n==0xa08 && !heldConfirmed) {
+                heldConfirmed=true;
+                ++diag.cachedConfirmed;
+            }
+        }
+        if (privilegedWalk && type==kScanResult && heldCaller) {
+            // A different root reader cannot cancel the service's callback
+            // or consume its preferred first result while delivery is pending.
+            if (serviceThread==heldCaller) forgetHeld();
+            else privilegedWalk=false;
+        }
+        const int err=getRequest(rq,io,b,*length,privilegedWalk);
         ++diag.getTotal;
         if (err) {
             const bool endOfWalk=(type==kScanResult || type==kBeaconScanCache) && err==kErrEndOfResults;
@@ -539,10 +696,31 @@ public:
     // Call under stationLock. The radio can have a recent result even
     // after the client has explicitly discarded its own cache by SET 90.
     bool cacheAvailable() const {
-        return power && !suspended && !discardScan && !cacheCleared && scanMs!=0;
+        return power && !suspended && !discardScan && !cacheCleared && scanNs!=0;
     }
-    bool takeScan() {
-        if (!scanWanted || scanning || !power) return false;
+    bool recentScan(uint64_t now) const {
+        return cacheAvailable() && now>=scanNs && now-scanNs<1500000000ull;
+    }
+    // Only explicit demand can extend the window. Passive completions
+    // cannot keep it alive, and a failed scan retains its cooldown.
+    bool extendBrowseWindow() {
+        if (displayOff || !cacheAvailable() || pending() || association.authorized || disconnectWanted)
+            return false;
+        browseUntilNs=sampleNs+kBrowseNs;
+        return true;
+    }
+    bool noteListRead() {
+        return extendBrowseWindow() && !scanning && !scanWanted && sampleNs>=refreshAfterNs;
+    }
+    bool scanCancelled() const { return discardScan; }
+    bool takeScan(uint64_t continuousNs=0) {
+        if (!displayOff && !scanWanted && !scanning && continuousNs && continuousNs<browseUntilNs &&
+            continuousNs>=refreshAfterNs && cacheAvailable() && !pending() &&
+            !association.authorized && !disconnectWanted && queued+owed()<kQueue) {
+            refreshAfterNs=continuousNs+kRefreshNs;
+            scanWanted=refreshOnly=true;
+        }
+        if (!scanWanted || scanning || !power || suspended) return false;
         scanWanted=false;
         scanning=true;
         return true;
@@ -563,29 +741,54 @@ public:
     // The coalesced result is not fresh RF data. A cache replay must not
     // reset the reported age or resurrect entries invalidated by a clear.
     void completeCachedScan() {
-        const bool report=scanning && !discardScan;
-        scanning=discardScan=false;
+        const bool report=scanning && !discardScan && !refreshOnly;
+        scanning=discardScan=refreshOnly=false;
         if (report) {
-            cursor=beaconCursor=0;
-            pushNotice(a80211::kEvScanDone);
+            beaconCursor=0;
+            finishLiveScan();
         }
     }
-    void scanned(const ScanList &list,bool success) {
-        const bool report=scanning && !discardScan;
-        if (power && !discardScan && success && list.count<=list.capacity && (!list.count || list.entries)) {
-            suspended=false;
+    void scanned(const ScanList &list,bool success,uint64_t completedNs=0) {
+        const bool wake=warming && power;
+        const bool report=(scanning && !discardScan) || (wake && scanWanted);
+        if (wake) scanWanted=false;
+        const bool publish=power && !discardScan && success && list.count<=list.capacity &&
+                           (!list.count || list.entries) && (!list.round || list.roundFrames);
+        const uint64_t observed=completedNs?completedNs:clockMs*1000000ull;
+        if (refreshOnly && !publish) {
+            // A failed firmware survey can exceed the refresh interval.
+            // Require new demand and a full cooldown after its completion.
+            browseUntilNs=0;
+            refreshAfterNs=observed+kRefreshNs;
+        }
+        if (publish) {
+            // A cache-only SET can race an outstanding maintenance survey.
+            // Recompute the first row against the new snapshot, never carry
+            // the old index, timestamp or a vanished network across rounds.
+            uint8_t previous[kSsidMax]{};
+            uint32_t keep=0;
+            if (refreshOnly && orderedWalk && !cursor && firstResult<scan.count) {
+                const auto &old=scan.bss[firstResult];
+                keep=old.ssidLength;
+                __builtin_memcpy(previous,old.ssid,keep);
+            }
+            suspended=warming=restartable=false;
             wipe(&scan,sizeof scan);
-            cursor=0;
+            readerCursor[0]=readerCursor[1]=0;
+            orderedWalk=false;
+            cursor=firstResult=0;
             beaconCursor=0;
-            scanMs=clockMs;
-            const bool cleared=cacheCleared;
+            scanNs=observed;
+            refreshAfterNs=scanNs+kRefreshNs;
+            if (!displayOff && !refreshOnly && !pending() && !association.authorized)
+                browseUntilNs=scanNs+kBrowseNs;
             cacheCleared=false;
             const uint32_t entries=a80211::detail::clip(list.count,kScanEntriesMax);
             for (uint32_t i=0;i<entries;++i) {
                 const auto &e=list.entries[i];
-                // A completed radio round may retain older BSS rows for the
-                // station selector. Do not republish those after a clear.
-                if (cleared && list.round && e.heardRound!=list.round) continue;
+                // The station selector keeps an extra round of candidates.
+                // Only entries heard this round have the new timestamp.
+                if (list.round && e.heardRound!=list.round) continue;
                 if (!wmiMacUsable(e.bssid) || e.rssi>0 || e.rssi<-128 || e.ssidLength>kSsidMax ||
                     e.rateCount>sizeof e.rates || e.rsnElementLength>sizeof e.rsnElement)
                     continue;
@@ -608,9 +811,15 @@ public:
                     b.rsnxeLength=e.rsnxeLength;
                 }
             }
+            if (keep) orderResults(previous,keep,false);
+            wipe(previous,sizeof previous);
         }
-        scanning=discardScan=false;
-        if (report) pushNotice(a80211::kEvScanDone);
+        // The live request owns this notice. Cached async handoff is
+        // separately confirmed by the service before it can be dispatched.
+        if (report && !refreshOnly) finishLiveScan();
+        // 24A446 wifid interprets event 15 as a PNO indication. Neither
+        // cache maintenance nor a power-on survey is a PNO match.
+        scanning=discardScan=refreshOnly=false;
     }
     void finish(uint32_t generation,const a80211::Association &a,uint32_t result) {
         if (!current(generation) || joinWanted) return;
@@ -650,11 +859,39 @@ public:
     }
     bool tick(uint64_t nowMs) {
         clockMs=nowMs;
-        if (!scanMs && scan.count) scanMs=nowMs;
+        if (heldCaller && !heldConfirmed && (nowMs<heldAt || nowMs-heldAt>1500))
+            forgetHeld();
+        if (!scanNs && scan.count) scanNs=nowMs*1000000ull;
         if (!pending() || nowMs<startMs || nowMs-startMs<30000) return false;
         disconnectWanted=true;
         stop(9,true);
         return true;
+    }
+    // Pull the confirmed receipt directly on the owner thread. It is
+    // never queued behind a later scan. Do not hold stationLock across KEV.
+    bool takeNotice(Event &e,bool &held) {
+        held=false;
+        if (postingScan) return false;
+        if (pop(e)) {
+            if (e.code==a80211::kEvScanDone) {
+                // All listeners on en0 see the same event, with no ID.
+                // Do not follow a queued completion with a second one.
+                if (heldConfirmed) forgetHeld();
+                postingScan=true;
+            }
+            return true;
+        }
+        if (!heldConfirmed || !power || suspended) return false;
+        heldCaller=heldAt=0;
+        heldConfirmed=false;
+        postingScan=held=true;
+        __builtin_memset(&e,0,sizeof e);
+        e.code=a80211::kEvScanDone;
+        return true;
+    }
+    void endScanNotice(bool held,bool sent) {
+        if (held && sent) ++diag.cachedNotified;
+        postingScan=false;
     }
     bool pop(Event &e) {
         using namespace a80211;

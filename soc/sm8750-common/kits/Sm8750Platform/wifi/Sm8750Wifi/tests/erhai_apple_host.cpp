@@ -66,11 +66,11 @@ struct Rig {
             CHECK(zeros(input.data(),input.size()));
         return rc;
     }
-    int get(int32_t type,uint32_t capacity=0) {
+    int get(int32_t type,uint32_t capacity=0,bool privileged=true) {
         bytes.fill(0xa5);
         n=capacity;
         value=-1;
-        const int rc=apple.request(false,type,&value,capacity?bytes.data():nullptr,&n,ms);
+        const int rc=apple.request(false,type,&value,capacity?bytes.data():nullptr,&n,ms,0,privileged);
         CHECK(n<=capacity && bytes[n]==0xa5 && (!rc || !n));
         return rc;
     }
@@ -453,6 +453,249 @@ static void testRejectionAndCancel() {
     r.empty();
 }
 
+static void testKnownNetworkScan() {
+    static ScanListWith<128> list;
+    list.count=128;
+    for (unsigned i=0;i<list.count;++i) {
+        auto &b=list.entries[i];
+        b.bssid[0]=2; b.bssid[5]=uint8_t(i+1);
+        b.ssidLength=4; b.ssidRaw[0]=0xfe; b.ssidRaw[1]=0;
+        b.ssidRaw[2]=0x42; b.ssidRaw[3]=uint8_t(i+1);
+        b.freq=2412; b.channel=1; b.rssi=-46;
+        b.capability=1;
+    }
+    auto ask=[](uint8_t idx,bool cached) {
+        Bytes q(0x1598);
+        q[0]=1; q[0x34]=cached?3:1;
+        if (idx) {
+            q[0x10]=4; q[0x14]=0xfe; q[0x16]=0x42; q[0x17]=idx;
+        }
+        return q;
+    };
+    Rig r;
+    r.apple.scanned(list,true,6000000000ull);
+    r.ms=44000;
+    for (auto row:{1u,2u,63u,128u,254u,0u}) {
+        const bool hit=row && row<=128;
+        for (bool cached:{false,true}) {
+            CHECK(!r.set(kScanReq,ask(uint8_t(row),cached)));
+            if (!cached) {
+                CHECK(r.apple.takeScan());
+                CHECK(r.set(kScanReq,ask(3,false))==16);
+                r.apple.scanned(list,true,r.ms*1000000ull);
+                r.next(kEvScanDone,0);
+            }
+            CHECK(r.get(kScanResult,139)==kErrInval);
+            for (unsigned i=1;i<=128;++i) {
+                CHECK(!r.get(kScanResult,2280));
+                const auto expected=hit && i<=row ? (i==1?row:i-1) : i;
+                CHECK(r.bytes[0x64]==expected);
+                CHECK(!r.get(erhai::kBeaconScanCache,2280) && r.bytes[0x64]==i);
+            }
+            CHECK(r.get(kScanResult,2280)==kErrEndOfResults);
+            CHECK(r.get(erhai::kBeaconScanCache,2280)==kErrEndOfResults);
+            CHECK(!r.get(kScanResult,2280) && r.bytes[0x64]==1);
+            r.empty();
+        }
+    }
+    const auto &d=r.apple.diagnostics();
+    CHECK(d.cachedRequests==6 && d.liveRequests==6 && d.namedRequests==10 && d.namedMatches==8);
+    CHECK(d.beaconWalks==12 && !d.emptyWalks && !d.expiredWalks);
+    // A second client walking either API cannot steal the pending first row.
+    CHECK(r.apple.takeScan(65000000000ull));
+    CHECK(!r.set(kScanReq,ask(91,true)));
+    auto saved=list.entries[90];
+    list.entries[90]=list.entries[7]; list.entries[7]=saved;
+    r.ms=69000;
+    r.apple.scanned(list,true,r.ms*1000000ull);
+    for (int i=0;i<3;++i) {
+        CHECK(!r.get(kScanResult,2280,false) && r.bytes[0x64]==i+1);
+        CHECK(!r.get(erhai::kBeaconScanCache,2280,false) && r.bytes[0x64]==i+1);
+    }
+    CHECK(!r.get(kScanResult,2280) && r.bytes[0x64]==91);
+    CHECK(!r.get(erhai::kBeaconScanCache,2280) && r.bytes[0x64]==1);
+    CHECK(d.namedRequests==11 && d.namedMatches==9);
+    r.empty();
+    CHECK(!r.set(kScanReq,ask(2,false)) && r.apple.takeScan());
+    CHECK(!r.set(erhai::kAbortScan));
+    r.next(kEvScanDone,0);
+    r.apple.scanned(list,true);
+    CHECK(!r.get(kScanResult,2280) && r.bytes[0x64]==1);
+    CHECK(!r.set(kScanReq,ask(128,false)) && r.apple.takeScan());
+    r.apple.completeCachedScan();
+    r.next(kEvScanDone,0);
+    CHECK(!r.get(kScanResult,2280) && r.bytes[0x64]==128);
+    CHECK(!r.set(kScanCacheClear) && r.get(erhai::kBeaconScanCache,2280)==5);
+    CHECK(d.emptyWalks==1);
+    r.empty();
+    std::puts("PASS known-network SET10: byte-exact first match, 128 rows once each, independent GET390, abort/clear");
+}
+
+// One startup, one cache-only SET10, then an otherwise silent radio.
+// A synchronous completion would race the listener, and retaining only
+// the boot survey would leave no entries under the 30 s age limit.
+static void testDiscoveryAfterBoot() {
+    static ScanListWith<104> list;
+    auto ns=[](unsigned s){return s*1000000000ull;};
+    for (unsigned count:{57u,71u,104u}) {
+        list.count=count;
+        for (unsigned i=0;i<count;++i) {
+            auto &b=list.entries[i];
+            b.bssid[0]=2; b.bssid[5]=uint8_t(i+1);
+            b.ssidLength=1; b.ssidRaw[0]='X';
+            b.freq=2412; b.channel=1; b.rssi=-46;
+        }
+        Rig r;
+        auto survey=[&](unsigned start) {
+            CHECK(r.apple.takeScan(ns(start)));
+            r.apple.scanned(list,true,ns(start+4));
+        };
+        r.apple.scanned(list,true,ns(6));
+        survey(24);
+        Bytes query(0x1598);
+        query[0]=1; query[0x34]=kScanTypeCached;
+        uint32_t n=uint32_t(query.size());
+        CHECK(!r.apple.request(true,kScanReq,&r.value,query.data(),&n,44000,ns(44),true,37));
+        bool held=false;
+        CHECK(!r.apple.takeNotice(r.event,held));
+        n=0xa08;
+        CHECK(r.apple.request(false,erhai::kPowerDebugInfo,&r.value,r.bytes.data(),&n,
+                              44001,ns(44)+1000000,true,37)==kErrUnsupported);
+        CHECK(r.apple.takeNotice(r.event,held) && held && r.event.code==kEvScanDone && !r.event.length);
+        r.apple.endScanNotice(held,true);
+        CHECK(!r.apple.takeNotice(r.event,held));
+        survey(46);
+        survey(68);
+        r.ms=78000;
+        for (unsigned i=0;i<count;++i) {
+            CHECK(!r.get(erhai::kBeaconScanCache,2280));
+            CHECK(u32(r.bytes.data()+0x84)==6000);
+        }
+        CHECK(r.get(erhai::kBeaconScanCache,2280)==kErrEndOfResults);
+        const auto &d=r.apple.diagnostics();
+        CHECK(d.cachedNotified==1 && d.beaconWalks==1 && !d.emptyWalks && !d.expiredWalks);
+        CHECK(!r.apple.takeNotice(r.event,held));
+    }
+    std::puts("PASS boot cache SET10 + GET115: one confirmed event, 57/71/104 fresh rows at 78 s");
+}
+
+static void testEarlyCacheDemand() {
+    // Conditional replay: a held-results SET10 at 42-44s, last boot
+    // survey at 92-94s, then no further demand before the 156s walk.
+    static ScanListWith<1> list;
+    list.count=1;
+    auto &b=list.entries[0];
+    b.bssid[0]=2; b.ssidLength=1; b.ssidRaw[0]='x';
+    b.freq=2412; b.channel=1; b.rssi=-48; b.capability=1;
+    Bytes q(5528); q[0]=1; q[0x34]=3;
+    unsigned cases=0;
+    for (int demand:{42,44}) for (int last:{92,93,94})
+    for (int a=2;a<=6;++a) for (int btime=2;btime<=6;++btime) {
+        Rig r;
+        auto ns=[](int t){return uint64_t(t)*1000000000ull;};
+        r.apple.scanned(list,true,ns(6));
+        CHECK(r.apple.takeScan(ns(24)));
+        r.apple.scanned(list,true,ns(28));
+        r.ms=uint64_t(demand)*1000;
+        CHECK(!r.set(kScanReq,q));
+        CHECK(!r.apple.takeScan());
+        // Complete the three remaining passive rounds of the startup window.
+        for (int t:{50,72,last}) {
+            CHECK(r.apple.takeScan(ns(t==last?90:t-4)));
+            r.apple.scanned(list,true,ns(t));
+        }
+        int t=last;
+        for (int elapsed:{a,btime}) {
+            t+=18;
+            CHECK(r.apple.takeScan(ns(t)));
+            t+=elapsed;
+            r.apple.scanned(list,true,ns(t));
+        }
+        r.ms=156000;
+        CHECK(!r.get(erhai::kBeaconScanCache,2280));
+        CHECK(u32(r.bytes.data()+0x84)==(156u-unsigned(t))*1000u);
+        CHECK(u32(r.bytes.data()+0x84)<=30000u);
+        CHECK(r.get(erhai::kBeaconScanCache,2280)==5);
+        CHECK(!r.apple.takeScan(ns(156)));
+        CHECK(!r.set(kScanReq,q) && !r.apple.takeScan(ns(160)));
+        r.empty();
+        ++cases;
+    }
+    CHECK(cases==150);
+    std::puts("PASS 150 early cache request timings: age <=30s, single bounded extension and no unsolicited event");
+}
+
+static void testBeaconWindow() {
+    static ScanListWith<104> list;
+    list.count=104;
+    for (uint8_t i=0;i<104;++i) {
+        auto &b=list.entries[i];
+        b.bssid[0]=2; b.bssid[5]=i+1;
+        b.ssidLength=1; b.ssidRaw[0]='X';
+        b.freq=2412; b.channel=1; b.rssi=-46;
+    }
+    Rig r;
+    auto walk=[&]() {
+        unsigned valid=0,total=0;
+        for (;;) {
+            int rc=r.get(erhai::kBeaconScanCache,2280);
+            if (rc==kErrEndOfResults) break;
+            CHECK(!rc && ++total<=104);
+            // 24A446 Apple80211GetBeaconCache with a 30-second age limit.
+            if (u32(r.bytes.data()+0x84)<=30000) ++valid;
+        }
+        CHECK(total==104);
+        return valid;
+    };
+    r.apple.scanned(list,true,1000000000ull);
+    r.ms=31000;
+    CHECK(walk()==104);
+    ++r.ms;
+    CHECK(walk()==0);
+    // Four cache walks 80 s apart. Only caller activity renews the window.
+    unsigned surveys=0;
+    for (r.ms=31002;r.ms<=351002;r.ms+=100) {
+        auto t=r.ms*1000000ull;
+        if (r.apple.takeScan(t)) {
+            ++surveys;
+            ++list.round; list.roundFrames=list.count;
+            for (auto &b:list.storage) b.heardRound=list.round;
+            r.apple.scanned(list,true,t+3400000000ull);
+        }
+        if ((r.ms-31002)%80000==0 && r.ms!=31002) {
+            CHECK(walk()==104);
+            r.apple.noteListRead();
+        }
+        r.empty();
+    }
+    CHECK(surveys>8 && surveys<=16);
+    r.ms+=100000;
+    CHECK(!r.apple.takeScan(r.ms*1000000ull));
+    CHECK(walk()==0 && r.apple.noteListRead() && r.apple.takeScan(r.ms*1000000ull));
+    r.ms+=21000;
+    r.apple.scanned(list,false,r.ms*1000000ull);
+    CHECK(!r.apple.takeScan(r.ms*1000000ull) && !r.apple.noteListRead());
+    CHECK(walk()==0 && !r.apple.noteListRead());
+    r.ms+=18001;
+    CHECK(r.apple.takeScan(r.ms*1000000ull));
+    list.roundFrames=0;
+    r.apple.scanned(list,true,r.ms*1000000ull);
+    CHECK(walk()==0); // a deaf round cannot rejuvenate old records
+    r.value=0;
+    CHECK(!r.set(erhai::kDisplayState));
+    r.ms+=20000;
+    CHECK(walk()==0 && !r.apple.noteListRead() && !r.apple.takeScan(r.ms*1000000ull));
+    r.value=1;
+    CHECK(!r.set(erhai::kDisplayState) && r.apple.takeScan(r.ms*1000000ull));
+    r.value=2;
+    CHECK(r.set(erhai::kDisplayState)==kErrInval);
+    r.value=0;
+    CHECK(!r.set(erhai::kDisplayState) && r.apple.scanCancelled());
+    r.apple.scanned(list,false,r.ms*1000000ull);
+    r.empty();
+    std::puts("PASS GET390 age cutoff, 104/104 visible over four 80s walks, idle expiry, screen off and timeout backoff");
+}
+
 static void testRadioDown() {
     Rig r;
     CHECK(!r.set(kAssociate,wire(656,8,10,63)) && !r.set(kScanReq,Bytes(56)));
@@ -519,6 +762,10 @@ int main() {
     testAssociation();
     testRejectionAndCancel();
     testRadioDown();
+    testKnownNetworkScan();
+    testDiscoveryAfterBoot();
+    testEarlyCacheDemand();
+    testBeaconWindow();
     testBoundedQueue();
     std::puts("Erhai Apple80211 host tests passed (592/656 requests, 548/28 events, power, scans, generation, timeout)");
 }

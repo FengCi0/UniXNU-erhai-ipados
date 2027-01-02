@@ -6,20 +6,24 @@ enum Metric { Level, LinkUp, Mission, Qmi, Wmi, Count, Overflow, LastResult, Fil
               Attached, IfError, Joins, StaPhase, JoinError, Assoc, EapRx, EapTx, Installed,
               Scans, Received, Transmitted, EventErrors, Metrics };
 uint32_t counters[Metrics];
-uint32_t appleDiag[18];
+uint32_t appleDiag[29];
 uint32_t once;
 void publish(Metric m,int v) { __atomic_store_n(counters+m,uint32_t(v),__ATOMIC_RELEASE); }
 unsigned metric(Metric m) { return __atomic_load_n(counters+m,__ATOMIC_ACQUIRE); }
 void publishAppleDiag(const policy::AppleDiag &d) {
-    const uint32_t v[18]={
+    const uint32_t v[]={
         d.getTotal,d.getErrors,d.setTotal,d.setErrors,
         uint32_t(d.lastGetErrType),uint32_t(d.lastGetErr),
         uint32_t(d.lastSetType),uint32_t(d.lastSetErr),
         d.joinCalls,d.joinErrors,
         d.lastJoinLen,d.lastJoinHdr0,d.lastJoinHdr4,d.lastJoinHdr8,d.lastJoinHdrC,
         d.lastJoinKeyLen,d.lastJoinCipher,uint32_t(d.lastJoinErr),
+        d.cachedRequests,d.liveRequests,d.namedRequests,d.namedMatches,
+        d.beaconWalks,d.expiredWalks,d.emptyWalks,
+        d.cachedArmed,d.cachedConfirmed,d.cachedNotified,d.cachedCancelled,
     };
-    for (unsigned i=0;i<18;++i) __atomic_store_n(appleDiag+i,v[i],__ATOMIC_RELAXED);
+    static_assert(sizeof v==sizeof appleDiag);
+    for (unsigned i=0;i<sizeof v/sizeof v[0];++i) __atomic_store_n(appleDiag+i,v[i],__ATOMIC_RELAXED);
 }
 uint32_t loadAppleDiag(unsigned i) { return __atomic_load_n(appleDiag+i,__ATOMIC_RELAXED); }
 PowerState powerState;
@@ -240,7 +244,7 @@ void scanWorker(void *,wait_result_t) {
         bzero(&scanLink,sizeof scanLink);
         publish(LastResult,rc);
         publish(Finished,1);
-        if (stationMode) stationDown();
+        if (stationMode) stationDown(rc==0);
         // An uncertain, in-flight key install requires a full hardware
         // shutdown before the next association. Wait for explicit OFF/ON.
         if (!stationMode || !netStarted || (rc && rc!=-716)) break;
@@ -249,6 +253,9 @@ void scanWorker(void *,wait_result_t) {
                 events();
                 sleepStation(1000);
             }
+            IOLockLock(stationLock);
+            apple.allowRestartAfterOff();
+            IOLockUnlock(stationLock);
         }
         publish(Level,0);
         while (!desiredPower()) {
@@ -314,12 +321,14 @@ extern "C" int erhai_wifi_snapshot(char *dst,unsigned bytes) {
     if (stationMode) {
         const int a=snprintf(dst+total,bytes-unsigned(total),
             "[wifi-a80211] get=%u/%u set=%u/%u eperm=%u lget=%d:%d lset=%d:%d jreq=%u/%u "
-            "jhdr=%u:%x:%x:%x:%x:%u:%u:%d v4ready=%u\n",
+            "jhdr=%u:%x:%x:%x:%x:%u:%u:%d v4ready=%u scan_req=%u/%u named=%u/%u walks=%u/%u/%u held=%u/%u/%u/%u\n",
             loadAppleDiag(0),loadAppleDiag(1),loadAppleDiag(2),loadAppleDiag(3),erhai_wifi_net_eperm(),
             int(loadAppleDiag(4)),int(loadAppleDiag(5)),int(loadAppleDiag(6)),int(loadAppleDiag(7)),
             loadAppleDiag(8),loadAppleDiag(9),loadAppleDiag(10),loadAppleDiag(11),loadAppleDiag(12),
             loadAppleDiag(13),loadAppleDiag(14),loadAppleDiag(15),loadAppleDiag(16),int(loadAppleDiag(17)),
-            __atomic_load_n(&ipReady,__ATOMIC_ACQUIRE));
+            __atomic_load_n(&ipReady,__ATOMIC_ACQUIRE),loadAppleDiag(18),loadAppleDiag(19),
+            loadAppleDiag(20),loadAppleDiag(21),loadAppleDiag(22),loadAppleDiag(23),loadAppleDiag(24),
+            loadAppleDiag(25),loadAppleDiag(26),loadAppleDiag(27),loadAppleDiag(28));
         if (a>0 && unsigned(total+a)<bytes) total+=a;
     }
     const int extra=policy::formatWifiCrash(gCrash,dst+total,bytes-unsigned(total));

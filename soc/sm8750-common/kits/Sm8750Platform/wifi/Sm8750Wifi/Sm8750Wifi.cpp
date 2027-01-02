@@ -150,7 +150,9 @@ void erhai_wifi_release_firmware();
 #include "ErhaiApple80211.h"
 #include "ErhaiWpa2.h"
 #include "ErhaiWifiNet.h"
+#include <mach/mach_time.h>
 #include <sys/errno.h>
+#include <sys/proc.h>
 #include <sys/random.h>
 #endif
 

@@ -114,13 +114,17 @@ roots = [
 config = "erhai"
 dsc = "Platforms/OnePlus/erhaiPkg/erhai.dsc"
 fd = "Build/erhaiPkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
-preflight = ["scripts/prepare-erhai-uefi.py", "scripts/check-erhai.py"]
+preflight = [
+  "scripts/prepare-erhai-uefi.py",
+  "scripts/check-erhai.py",
+  "device:scripts/prepare-erhai-quiet-menu.py --tree . --overlay",
+]
 submodules = ["Common/Mu", "Common/Mu_OEM_Sample", "Silicium-ACPI", "Silicon/Silicium/OpensslPkg/Library/OpensslLib/openssl"]
 patches = ["Resources/MuPatches/Gic-Spurious.patch"]
 packages = [
   "{uefi}",
   "{uefi}/Platforms/OnePlus",
-  "{tree}/package",
+  "{tree}/build/erhai-menu/package",
   "{tree}/drivers/DarwinBoot",
   "{edk2}",
   "{uefi}/Common/Mu",
@@ -140,6 +144,8 @@ SHIP_MODE = "FALSE"
 BUILDID_STRING = "erhai-ipados27"
 
 [payload]
+# The first-stage OS selector already confirmed the iPadOS choice.
+timeout = 0
 volume = "ERHAIESP"
 size_mib = 176
 root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
